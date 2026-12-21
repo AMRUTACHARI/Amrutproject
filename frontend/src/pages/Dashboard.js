@@ -1,3 +1,4 @@
+import { ScanMode, readPhoto } from "@/components/PlantCheck";
 import React, { useEffect, useState, useRef, useMemo } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Shell, PageHeader } from "@/components/Navbar";
@@ -65,7 +66,10 @@ export default function Dashboard() {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [cloud, setCloud] = useState(false);
   const [image, setImage] = useState(null);
+  useEffect(() => setCloud(false), [image]);
+  const [custom, setCustom] = useState("");
   const [plant, setPlant] = useState("");
   const [scanning, setScanning] = useState(false);
   const [scanStage, setScanStage] = useState(0);
@@ -112,19 +116,15 @@ export default function Dashboard() {
     return () => clearInterval(interval);
   }, [scanning]);
 
-  const onFile = (file) => {
+  const onFile = async (file) => {
     if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      setError("Please choose a valid image file (JPEG, PNG or WEBP).");
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      setImage(reader.result);
-      setResult(null);
+    try {
+      setImage(await readPhoto(file));
+      setResult(null); setPlant("");
       setError("");
-    };
-    reader.readAsDataURL(file);
+    } catch {
+      setError("Choose a readable JPEG, PNG or WebP photo.");
+    }
   };
 
   const loadSamplePlant = async (sample) => {
@@ -137,7 +137,7 @@ export default function Dashboard() {
       reader.onloadend = () => {
         setImage(reader.result);
         setResult(null);
-        toast.info(`Loaded photo for ${sample.label}. Click "Check Plant Health".`);
+        toast.info(`Loaded photo for ${sample.label}. Ready to compare.`);
       };
       reader.readAsDataURL(blob);
     } catch {
@@ -152,13 +152,14 @@ export default function Dashboard() {
     }
     setScanning(true);
     setError("");
+    setResult(null);
     try {
       const { data } = await api.post("/scans", {
-        image_base64: image,
-        plant_name: plant === "Other / Auto-detect" ? "" : plant,
-      });
+        image_base64: image, use_cloud: cloud,
+        plant_name: plant === "Other / Auto-detect" ? "" : plant === "custom" ? custom : plant,
+      }, { timeout: 30000 });
       setResult(data.scan);
-      toast.success("Plant health check complete.");
+      toast.success("Photo review complete.");
       loadRecent();
     } catch (err) {
       setError(apiError(err));
@@ -211,9 +212,9 @@ export default function Dashboard() {
   };
 
   const scanMessages = [
-    "Analyzing leaf venation & chloroplast density…",
-    "Cross-referencing subcontinent botanical pathogen models…",
-    "Formulating targeted organic Ayurvedic remedy protocol…",
+    "Checking photo quality…",
+    "Reviewing the image…",
+    "Preparing your report…",
   ];
 
   return (
@@ -222,7 +223,7 @@ export default function Dashboard() {
         <PageHeader
           eyebrow={`Plant Care Studio • ${user.name.split(" ")[0]}`}
           title="Scan Your Plant"
-          description="Take or upload a photo of any sick leaf, stem, or plant. We'll tell you what's wrong and give you simple, natural remedies to fix it."
+          description="Photograph one plant in daylight. Use a whole-plant view for identification or a close-up for symptoms."
           action={
             <Button
               asChild
@@ -354,7 +355,7 @@ export default function Dashboard() {
                           <div className="mx-4 rounded-2xl border border-accent/40 bg-background/90 px-5 py-3 text-center shadow-lg backdrop-blur-md">
                             <div className="flex items-center justify-center gap-2 text-accent font-mono text-xs uppercase tracking-wider font-semibold">
                               <Sparkles className="h-4 w-4 animate-spin" />
-                              <span>AI Diagnostic Engine Active</span>
+                              <span>{cloud ? "Plant.id analysis" : "Comparing photos"}</span>
                             </div>
                             <p className="mt-1 font-mono text-[11px] text-muted-foreground transition-all">
                               {scanMessages[scanStage]}
@@ -375,7 +376,7 @@ export default function Dashboard() {
                             onClick={reset}
                             className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md hover:bg-black transition-colors"
                             data-testid="clear-image-button"
-                            title="Remove photo"
+                            disabled={scanning} title="Remove photo"
                           >
                             <X className="h-4 w-4" />
                           </button>
@@ -390,14 +391,15 @@ export default function Dashboard() {
                   </div>
                 )}
 
-                {/* Configuration controls */}
+                {image && <ScanMode cloud={cloud} onChange={setCloud} busy={scanning} />}
                 <div className="mt-5 flex flex-col gap-3 sm:flex-row">
-                  <Select value={plant} onValueChange={setPlant}>
+                  <Select disabled={scanning} value={plant} onValueChange={setPlant}>
                     <SelectTrigger className="sm:w-64 rounded-xl" data-testid="dashboard-spice-select">
-                      <SelectValue placeholder="Select plant name (or auto-detect)" />
+                      <SelectValue placeholder="Optional label" />
                     </SelectTrigger>
                     <SelectContent className="max-h-80">
-                      <SelectItem value="Other / Auto-detect">Auto-detect plant (AI)</SelectItem>
+                      <SelectItem value="Other / Auto-detect">No label</SelectItem>
+                      <SelectItem value="custom">Enter another plant name</SelectItem>
                       {Object.entries(plantGroups).map(([groupName, items]) => (
                         <SelectGroup key={groupName}>
                           <SelectLabel className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
@@ -422,12 +424,12 @@ export default function Dashboard() {
                     {scanning ? (
                       <>
                         <Loader2 className="mr-2 h-4 w-4 animate-spin text-accent" />
-                        Analyzing plant health…
+                        Reviewing photo…
                       </>
                     ) : (
                       <>
                         <ScanLine className="mr-2 h-4 w-4" />
-                        Check Plant Health
+                        {cloud ? "Check plant health" : "Compare photo"}
                       </>
                     )}
                   </Button>
@@ -530,7 +532,7 @@ export default function Dashboard() {
                               {s.plant_name || "Plant"}
                             </p>
                             <p className="font-mono text-[10px] text-muted-foreground mt-0.5">
-                              {new Date(s.created_at).toLocaleDateString()} · Health: {s.health_score}/100
+                              {new Date(s.created_at).toLocaleDateString()} · {s.health_score == null ? (s.status === "Unknown" ? "Inconclusive" : s.status) : s.health_score + "/100"}
                             </p>
                           </div>
                           <Badge

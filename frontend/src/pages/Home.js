@@ -1,3 +1,4 @@
+import { ScanMode, readPhoto } from "@/components/PlantCheck";
 import React, { useState, useEffect } from "react";
 import { Link, useNavigate, useLocation } from "react-router-dom";
 import { Shell } from "@/components/Navbar";
@@ -225,7 +226,9 @@ export default function Home() {
   const [selectedCategory, setSelectedCategory] = useState("all");
   const [modalSpice, setModalSpice] = useState(null);
 
+  const [cloud, setCloud] = useState(false);
   const [homeImage, setHomeImage] = useState(null);
+  useEffect(() => setCloud(false), [homeImage]);
   const [homeScan, setHomeScan] = useState(null);
   const [homeScanning, setHomeScanning] = useState(false);
   const [homeScanError, setHomeScanError] = useState("");
@@ -248,19 +251,15 @@ export default function Home() {
 
   const cta = () => navigate(authed ? "/dashboard" : "/signup");
 
-  const readHomeImage = (file) => {
+  const readHomeImage = async (file) => {
     if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      setHomeScanError("Choose a plant photo in JPG, PNG, or WEBP format.");
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      setHomeImage(reader.result);
+    try {
+      setHomeImage(await readPhoto(file));
       setHomeScan(null);
       setHomeScanError("");
-    };
-    reader.readAsDataURL(file);
+    } catch {
+      setHomeScanError("Choose a readable JPEG, PNG or WebP photo.");
+    }
   };
 
   const scanHomeImage = async () => {
@@ -272,7 +271,7 @@ export default function Home() {
     setHomeScanning(true);
     setHomeScanError("");
     try {
-      const { data } = await api.post("/scans", { image_base64: homeImage, plant_name: "" });
+      const { data } = await api.post("/scans", { image_base64: homeImage, plant_name: "", use_cloud: cloud }, { timeout: 30000 });
       setHomeScan(data.scan);
     } catch (err) {
       setHomeScanError(apiError(err));
@@ -450,12 +449,11 @@ export default function Home() {
               A clearer picture of plant health
             </h2>
             <p className="mt-3 text-xs sm:text-sm leading-relaxed text-muted-foreground">
-              Upload or snap a photo of any leaf, stem, or whole plant. FLORAai checks for visible signs of diseases, pests,
-              or nutrient deficiencies and delivers an actionable care report.
+              Upload or snap a photo of any leaf, stem, or whole plant. Compare reference images or opt into Plant.id for broader identification and health suggestions when available.
             </p>
             <div className="mt-4 flex flex-wrap gap-2 text-xs text-muted-foreground">
-              <span className="rounded-full border border-primary/10 bg-background px-3 py-1">All Subcontinent Species</span>
-              <span className="rounded-full border border-primary/10 bg-background px-3 py-1">Organic Remedies</span>
+              <span className="rounded-full border border-primary/10 bg-background px-3 py-1">46 reference plants</span>
+              <span className="rounded-full border border-primary/10 bg-background px-3 py-1">Photo comparison</span>
             </div>
           </div>
 
@@ -475,7 +473,7 @@ export default function Home() {
                   <img src={homeImage} alt="Selected plant" className="max-h-80 w-full object-contain" />
                   <button
                     type="button"
-                    onClick={() => { setHomeImage(null); setHomeScan(null); }}
+                    disabled={homeScanning} onClick={() => { setHomeImage(null); setHomeScan(null); }}
                     aria-label="Remove photo"
                     className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-full bg-black/70 text-white hover:bg-black transition-colors"
                   >
@@ -505,6 +503,7 @@ export default function Home() {
                 </p>
               )}
 
+              {authed && homeImage && !homeScan && <ScanMode cloud={cloud} onChange={setCloud} busy={homeScanning} />}
               {homeImage && !homeScan && (
                 <div className="mt-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                   <p className="text-xs text-muted-foreground">
@@ -522,7 +521,7 @@ export default function Home() {
                       </>
                     ) : (
                       <>
-                        <ScanLine className="mr-2 h-4 w-4" /> {authed ? "Check Plant Health" : "Sign in to Scan"}
+                        <ScanLine className="mr-2 h-4 w-4" /> {authed ? (cloud ? "Check plant health" : "Compare photo") : "Sign in to Scan"}
                       </>
                     )}
                   </Button>
@@ -612,7 +611,7 @@ export default function Home() {
                     </div>
 
                     <div className="flex items-center justify-between text-white/90 font-mono text-[9px] sm:text-[10px] tracking-widest uppercase">
-                      <span>CONFIDENCE: {activeSpecimen.confidence}%</span>
+                      <span>ILLUSTRATIVE EXAMPLE</span>
                       <span className="text-accent">{activeSpecimen.status}</span>
                     </div>
                   </div>
@@ -942,7 +941,7 @@ export default function Home() {
 
               <div className="rounded-2xl border border-primary/15 bg-secondary/30 p-3.5">
                 <h4 className="font-mono text-[10px] uppercase tracking-wider text-primary font-bold">
-                  Natural Organic Remedies to Fix It
+                  Natural Photo comparison to Fix It
                 </h4>
                 <div className="mt-1.5 space-y-1">
                   {Array.isArray(modalSpice.remedies) ? (
@@ -1020,7 +1019,7 @@ export default function Home() {
               {
                 step: "03",
                 icon: Leaf,
-                title: "3. Organic Remedies",
+                title: "3. Photo comparison",
                 subtitle: "100% natural, safe, and organic",
                 text: "Gives easy recipes like neem oil spray, proper watering, and preventive tips.",
               },

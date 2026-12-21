@@ -1,3 +1,4 @@
+import { PlantCheck } from "./PlantCheck";
 import React, { useState } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -73,6 +74,7 @@ export function ScanResult({ scan }) {
   const [lightbox, setLightbox] = useState(false);
 
   if (!scan) return null;
+  if (scan.analysis) return <PlantCheck scan={scan} />;
 
   const healthy = scan.status === "Healthy";
   const remediesList = Array.isArray(scan.remedies) ? scan.remedies : [];
@@ -118,7 +120,7 @@ export function ScanResult({ scan }) {
       `Plant Name: ${scan.plant_name || "Plant"}`,
       `Scientific Name: ${scan.scientific_name || "N/A"}`,
       `Plant Family: ${scan.plant_family || "N/A"}`,
-      `Health Status: ${scan.status} (Health Score: ${scan.health_score}/100, Accuracy: ${scan.confidence}%)`,
+      `Health Status: ${scan.status} (Health Score: ${scan.health_score}/100, Legacy score: ${scan.confidence}%)`,
       ``,
       `[Role & Uses in India]:`,
       `${scan.plant_role || "N/A"}`,
@@ -267,7 +269,7 @@ export function ScanResult({ scan }) {
                 {scan.scientific_name || scan.plant_name}
               </p>
               <div className="flex items-center justify-between mt-1 text-[10px] font-mono text-white/75">
-                <span>Confidence: {scan.confidence}%</span>
+                <span>Legacy estimate: {scan.confidence}%</span>
                 {scan.plant_family && <span className="text-accent">{scan.plant_family}</span>}
               </div>
             </div>
@@ -347,7 +349,7 @@ export function ScanResult({ scan }) {
                     What We Observed in this Photo
                   </span>
                   <span className="font-mono text-[10px] text-muted-foreground font-mono">
-                    Confidence: {scan.confidence}%
+                    Legacy estimate: {scan.confidence}%
                   </span>
                 </div>
                 <p className="mt-2 text-xs sm:text-sm leading-relaxed text-foreground/90">

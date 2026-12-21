@@ -1,30 +1,16 @@
 from __future__ import annotations
-import os
-import re
-import json
-import logging
+import asyncio
 import base64
+from functools import lru_cache
 import io
-import httpx
-import numpy as np
-from PIL import Image, ImageFilter
-from dotenv import load_dotenv
+import logging
+import os
 from pathlib import Path
 
-try:
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-    import torchvision.models as models
-    from torchvision import transforms
-    TORCH_AVAILABLE = True
-except Exception as e:
-    torch = None
-    nn = None
-    F = None
-    models = None
-    transforms = None
-    TORCH_AVAILABLE = False
+import httpx
+import numpy as np
+from PIL import Image, ImageOps
+from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -1674,902 +1660,137 @@ EXPANDED_BOTANICAL_KNOWLEDGE = [
 
 SPICE_KNOWLEDGE = EXPANDED_BOTANICAL_KNOWLEDGE
 
-# Dynamic prototype maps for all 45 species in the botanical library
-CANONICAL_TO_PROTOTYPE = {p["stem"]: p["stem"] for p in EXPANDED_BOTANICAL_KNOWLEDGE}
-PROTOTYPE_TO_CANONICAL = {p["stem"]: p["stem"] for p in EXPANDED_BOTANICAL_KNOWLEDGE}
+class InvalidPhoto(ValueError):
+    pass
 
-_PLANT_BY_STEM = {p["stem"].lower(): p for p in EXPANDED_BOTANICAL_KNOWLEDGE}
-_PLANT_BY_NAME = {p["name"].lower(): p for p in EXPANDED_BOTANICAL_KNOWLEDGE}
-_PLANT_BY_SCI = {p["scientific_name"].lower(): p for p in EXPANDED_BOTANICAL_KNOWLEDGE}
-_PLANT_ALIASES = {}
 
-for p in EXPANDED_BOTANICAL_KNOWLEDGE:
-    for alias in p.get("aliases", []):
-        _PLANT_ALIASES[alias.lower()] = p
-
-# Explicit normalized synonym mapping dictionary for target plants and frequent user queries
-EXPLICIT_NAME_ALIASES = {
-    # Lipstick palm / Sealing Wax Palm
-    "pink lip stick palm": "lipstick_palm",
-    "pink lipstick palm": "lipstick_palm",
-    "pink lipstick palm tree": "lipstick_palm",
-    "lipstick palm": "lipstick_palm",
-    "lip stick palm": "lipstick_palm",
-    "pink palm": "lipstick_palm",
-    "red lipstick palm": "lipstick_palm",
-    "red palm": "lipstick_palm",
-    "sealing wax palm": "lipstick_palm",
-    "cyrtostachys renda": "lipstick_palm",
-    "cyrtostachys": "lipstick_palm",
-    "kempu taale": "lipstick_palm",
-    "kempu thaale": "lipstick_palm",
-    "kempu mara": "lipstick_palm",
-    "ಲಿಪ್‌ಸ್ಟಿಕ್ ಪಾಮ್": "lipstick_palm",
-    "ಕೆಂಪು ತಾಳೆ": "lipstick_palm",
-
-    # Badam / Indian Almond
-    "inidan badam": "badam",
-    "indian badam": "badam",
-    "badam": "badam",
-    "badam plant": "badam",
-    "badam tree": "badam",
-    "badam mara": "badam",
-    "badami gida": "badam",
-    "badami mara": "badam",
-    "badami": "badam",
-    "indian almond": "badam",
-    "sea almond": "badam",
-    "tropical almond": "badam",
-    "terminalia catappa": "badam",
-    "terminalia": "badam",
-    "ಬಾದಾಮಿ ಗಿಡ": "badam",
-    "ಬಾದಾಮಿ ಮರ": "badam",
-    "ಬಾದಾಮಿ": "badam",
-
-    # Painted nettle / Coleus
-    "painted nettle": "coleus",
-    "painted nettle plant": "coleus",
-    "painted nettle leaf": "coleus",
-    "painted-nettle": "coleus",
-    "coleus": "coleus",
-    "coleus plant": "coleus",
-    "kannadi soppu": "coleus",
-    "plectranthus scutellarioides": "coleus",
-    "plectranthus": "coleus",
-    "coleus blumei": "coleus",
-    "solenostemon": "coleus",
-    "mayflower foliage": "coleus",
-    "ಕನ್ನಡಿ ಸೊಪ್ಪು": "coleus",
-
-    # Snake plant / Sansevieria
-    "snake plant": "snake_plant",
-    "snakeplant": "snake_plant",
-    "snake": "snake_plant",
-    "sansevieria": "snake_plant",
-    "haavu gida": "snake_plant",
-    "ಹಾವು ಗಿಡ": "snake_plant",
-    "mother in law s tongue": "snake_plant",
-    "mother in laws tongue": "snake_plant",
-    "mother-in-laws-tongue": "snake_plant",
-    "dracaena trifasciata": "snake_plant",
-    "dracaena": "snake_plant",
-
-    # Money plant / Golden Pothos
-    "money plant": "money_plant",
-    "moneyplant": "money_plant",
-    "mani plant": "money_plant",
-    "pothos": "money_plant",
-    "golden pothos": "money_plant",
-    "devil s ivy": "money_plant",
-    "devils ivy": "money_plant",
-    "devil's ivy": "money_plant",
-    "epipremnum aureum": "money_plant",
-    "epipremnum": "money_plant",
-    "ಮನಿ ಪ್ಲಾಂಟ್": "money_plant",
-
-    # Bismarck palm / Silver Fan Palm
-    "bismarck palm": "bismarck_palm",
-    "bismarck palm tree": "bismarck_palm",
-    "bismarck": "bismarck_palm",
-    "bismarckia": "bismarck_palm",
-    "bismarckia nobilis": "bismarck_palm",
-    "bismarque": "bismarck_palm",
-    "silver fan palm": "bismarck_palm",
-    "silver palm": "bismarck_palm",
-    "belli taale": "bismarck_palm",
-    "belli bisanige taale": "bismarck_palm",
-    "ಬೆಳ್ಳಿ ಬೀಸಣಿಗೆ ತಾಳೆ": "bismarck_palm",
-    "ಬೆಳ್ಳಿ ತಾಳೆ": "bismarck_palm",
-}
-
-def _plant_record_for_name(name: str) -> dict | None:
-    if not name:
-        return None
-    nl = name.strip().lower()
-    clean = " ".join(nl.replace("-", " ").replace("_", " ").split())
-    clean_nospace = clean.replace("lip stick", "lipstick").replace("inidan", "indian")
-
-    # 0. Check explicit alias dictionary first
-    if clean in EXPLICIT_NAME_ALIASES:
-        return _PLANT_BY_STEM.get(EXPLICIT_NAME_ALIASES[clean])
-    if clean_nospace in EXPLICIT_NAME_ALIASES:
-        return _PLANT_BY_STEM.get(EXPLICIT_NAME_ALIASES[clean_nospace])
-
-    # 1. Exact stem match
-    if nl in _PLANT_BY_STEM:
-        return _PLANT_BY_STEM[nl]
-    if clean in _PLANT_BY_STEM:
-        return _PLANT_BY_STEM[clean]
-
-    # 2. Exact full name, scientific name, or alias
-    if nl in _PLANT_BY_NAME:
-        return _PLANT_BY_NAME[nl]
-    if nl in _PLANT_BY_SCI:
-        return _PLANT_BY_SCI[nl]
-    if nl in _PLANT_ALIASES:
-        return _PLANT_ALIASES[nl]
-    if clean in _PLANT_ALIASES:
-        return _PLANT_ALIASES[clean]
-    if clean_nospace in _PLANT_ALIASES:
-        return _PLANT_ALIASES[clean_nospace]
-
-    # 3. Direct substring match against name, stem, or alias
-    for p in EXPANDED_BOTANICAL_KNOWLEDGE:
-        p_name = p["name"].lower()
-        p_stem = p["stem"].lower()
-        if clean == p_name or clean in p_name or clean == p_stem or clean in p_stem:
-            return p
-        for a in p.get("aliases", []):
-            al = a.lower()
-            if clean == al or clean in al:
-                return p
-
-    # 4. Token-level matching (excluding generic words like plant, tree, palm, crop, leaf, etc.)
-    nl_tokens = set(re.findall(r"\w+", clean))
-    meaningful = {t for t in nl_tokens if t not in {
-        "plant", "tree", "palm", "crop", "leaf", "herb", "shrub", "gida", "mara",
-        "flower", "grass", "vine", "foliage", "seed", "fruit"
-    }}
-    if not meaningful:
-        meaningful = nl_tokens
-
-    best_p = None
-    best_overlap = 0
-    for p in EXPANDED_BOTANICAL_KNOWLEDGE:
-        all_text = " ".join([
-            p.get("stem", ""),
-            p.get("name", ""),
-            p.get("scientific_name", ""),
-            p.get("kannada_name", ""),
-            " ".join(p.get("aliases", []))
-        ]).lower()
-        p_tokens = set(re.findall(r"\w+", all_text))
-        overlap = len(meaningful.intersection(p_tokens))
-        if overlap > best_overlap:
-            best_overlap = overlap
-            best_p = p
-
-    if best_overlap > 0:
-        return best_p
-    return None
-
-def _unknown_result(reason: str, plant_name: str = "", record: dict | None = None) -> dict:
-    """Strictly reject non-plants or unidentifiable objects with health score 0."""
-    return {
-        "plant_name": "Unrecognized / Non-Plant Object",
-        "kannada_name": "ಗುರುತಿಸಲಾಗದ ವಸ್ತು",
-        "tamil_name": "ಗುರುತಿಸಲಾಗದ ವಸ್ತು",
-        "scientific_name": "Non-botanical specimen",
-        "plant_family": "Unrecognized",
-        "plant_role": "This image does not match any living botanical species in the curated FLORAai library.",
-        "plant_description": "No living plant foliage, leaf venation, chlorophyll pigment, or botanical structure was detected.",
-        "status": "Unknown",
-        "health_score": 0,
-        "confidence": 0,
-        "diagnosis": reason,
-        "problem_cause": "The scanning engine requires visible plant leaves, stems, or flowers to perform botanical identification and health diagnosis.",
-        "issues": ["No plant foliage detected in frame", "Image is not a recognized plant specimen"],
-        "remedies": [
-            "Take a fresh photo of the plant in bright natural daylight.",
-            "Hold the camera 12 to 18 inches away from the leaves or fronds.",
-            "Ensure the plant foliage fills most of the photo frame.",
-        ],
-        "precautions": [
-            "Avoid photos of cars, animals, rooms, screens, or non-living objects.",
-            "Ensure the camera lens is clean and focused before scanning.",
-        ],
-        "is_mock": False,
-    }
-
-def _catalog_identity(record: dict) -> dict:
-    return {
-        "plant_name": record["name"],
-        "kannada_name": record.get("kannada_name", ""),
-        "tamil_name": record.get("kannada_name", ""),
-        "scientific_name": record["scientific_name"],
-        "plant_family": record["family"],
-        "plant_role": record["role"],
-        "plant_description": record["description"],
-    }
-
-VALID_STATUSES = [
-    "Healthy",
-    "Leaf Spot",
-    "Blight",
-    "Root Rot",
-    "Deficiency",
-    "Pest Infestation",
-    "Viral",
-    "Wilt",
-    "Unknown",
-]
-
-def _normalize_status(raw_status: str) -> str:
-    s_lower = (raw_status or "").strip().lower()
-    for valid in VALID_STATUSES:
-        if valid.lower() == s_lower:
-            return valid
-    mapping = [
-        ("Healthy", ("healthy", "normal", "optimal", "good")),
-        ("Leaf Spot", ("spot", "cercospora", "blotch")),
-        ("Blight", ("blight", "rot", "scorch", "burn")),
-        ("Deficiency", ("deficien", "chlorosis", "yellow")),
-        ("Pest Infestation", ("pest", "aphid", "mite", "borer", "caterpillar", "bug")),
-        ("Root Rot", ("root rot", "damping", "wilt root")),
-        ("Viral", ("virus", "mosaic", "viral")),
-        ("Wilt", ("wilt", "fusarium")),
-    ]
-    return next((status for status, keywords in mapping if any(k in s_lower for k in keywords)), "Unknown")
-
-if TORCH_AVAILABLE and nn is not None:
-    class FloraDualNet(nn.Module):
-        """Dual-head neural classifier: Species Identification + Foliar Pathology Recognition."""
-        def __init__(self, backbone, num_species: int = 45, num_conditions: int = 6):
-            super().__init__()
-            self.backbone = backbone
-            self.backbone.classifier = nn.Identity()
-
-            # Species head: Maps invariant deep features to species classes
-            self.species_head = nn.Sequential(
-                nn.Linear(576, 256),
-                nn.BatchNorm1d(256),
-                nn.ReLU(),
-                nn.Dropout(0.2),
-                nn.Linear(256, num_species),
-            )
-
-            # Pathology head: Maps features to foliar health condition
-            self.pathology_head = nn.Sequential(
-                nn.Linear(576, 128),
-                nn.BatchNorm1d(128),
-                nn.ReLU(),
-                nn.Dropout(0.2),
-                nn.Linear(128, num_conditions),
-            )
-
-        def forward(self, x):
-            feat = self.backbone(x)
-            feat_norm = F.normalize(feat, p=2, dim=1)
-            species_logits = self.species_head(feat)
-            pathology_logits = self.pathology_head(feat)
-            return feat_norm, species_logits, pathology_logits
-else:
-    class FloraDualNet:  # type: ignore
-        pass
-
-_DEVICE = torch.device("cpu") if TORCH_AVAILABLE and torch is not None else None
-_DUAL_NET = None
-_PROTOTYPE_EMBEDDINGS = None
-_BOTANICAL_CENTROIDS = None
-_STEM_LIST = [p["stem"] for p in EXPANDED_BOTANICAL_KNOWLEDGE]
-_CONDITIONS_LIST = [
-    "Healthy",
-    "Leaf Spot",
-    "Blight",
-    "Deficiency",
-    "Pest Infestation",
-    "Powdery Mildew",
-]
-
-if TORCH_AVAILABLE and transforms is not None:
-    _TRANSFORM = transforms.Compose([
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-    ])
-else:
-    _TRANSFORM = None
-
-def extract_pure_botanical_features(im: Image.Image) -> np.ndarray:
-    """Zero-dependency pure-NumPy 92-dimensional botanical feature extractor.
-    Combines spatial grid color moments, multi-channel color histograms,
-    and foliar pigment/structural indices."""
-    im128 = im.convert("RGB").resize((128, 128))
-    arr = np.asarray(im128, dtype=np.float32) / 255.0
-    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-    
-    # 1. 4x4 spatial grid means (16 blocks x 3 channels = 48 dimensions)
-    grid = arr.reshape(4, 32, 4, 32, 3).mean(axis=(1, 3)).flatten()
-    
-    # 2. 12-bin histograms per color channel (36 dimensions)
-    r_hist, _ = np.histogram(r, bins=12, range=(0, 1), density=True)
-    g_hist, _ = np.histogram(g, bins=12, range=(0, 1), density=True)
-    b_hist, _ = np.histogram(b, bins=12, range=(0, 1), density=True)
-    hist = np.concatenate([r_hist, g_hist, b_hist]) * (1.0 / 12.0)
-    
-    # 3. 8 botanical pigment & structural indices (8 dimensions)
-    r255, g255, b255 = arr[:, :, 0] * 255, arr[:, :, 1] * 255, arr[:, :, 2] * 255
-    green = ((g255 > 35) & (g255 > r255 * 0.8) & (g255 > b255 * 0.8)).mean()
-    magenta = ((r255 > 75) & (b255 > 45) & (r255 > g255 * 1.08)).mean()
-    scarlet = ((r255 > 105) & (r255 > g255 * 1.32) & (r255 > b255 * 1.12) & (b255 < 130)).mean()
-    silver = ((arr.mean(axis=2) > 0.32) & (np.abs(r255 - g255) < 24) & (np.abs(g255 - b255) < 24) & (b255 >= r255 * 0.88)).mean()
-    gold = ((r255 > 125) & (g255 > 125) & (b255 < 100) & (np.abs(r255 - g255) < 35)).mean()
-    copper = ((r255 > 105) & (g255 > 45) & (g255 < 115) & (b255 < 75) & (r255 > g255 + 18)).mean()
-    dx = np.abs(np.diff(arr, axis=1)).mean()
-    dy = np.abs(np.diff(arr, axis=0)).mean()
-    vert = dx / (dy + 1e-5)
-    std = arr.std()
-    
-    bot_feats = np.array([green, magenta, scarlet, silver, gold, copper, vert, std], dtype=np.float32)
-    feat = np.concatenate([grid, hist, bot_feats])
-    norm = np.linalg.norm(feat)
-    return feat / (norm + 1e-7)
-
-def _init_vision_model():
-    """Lazy load FloraDualNet neural classifier, prototype embeddings, and pure botanical centroids."""
-    global _DUAL_NET, _PROTOTYPE_EMBEDDINGS, _BOTANICAL_CENTROIDS
-
-    # 1. Pure NumPy botanical centroids (works everywhere with zero PyTorch dependency)
-    if _BOTANICAL_CENTROIDS is None:
-        try:
-            centroids_path = ROOT_DIR / "botanical_centroids.npy"
-            if centroids_path.exists():
-                _BOTANICAL_CENTROIDS = np.load(centroids_path, allow_pickle=True).item()
-                logger.info(f"Loaded {len(_BOTANICAL_CENTROIDS)} pure botanical centroids.")
-        except Exception as e:
-            logger.error(f"Failed to load botanical centroids: {e}")
-
-    # 2. PyTorch DualNet and prototype embeddings (when PyTorch runtime is available)
-    if not TORCH_AVAILABLE:
-        return
-    if _DUAL_NET is None:
-        try:
-            backbone = models.mobilenet_v3_small(weights=None)
-            m = FloraDualNet(backbone, num_species=len(_STEM_LIST), num_conditions=len(_CONDITIONS_LIST))
-            weights_path = ROOT_DIR / "models" / "flora_neural_engine.pt"
-            if weights_path.exists():
-                m.load_state_dict(torch.load(weights_path, map_location=_DEVICE))
-                logger.info("Loaded trained FloraDualNet weights successfully.")
-            else:
-                logger.warning(f"Weights file not found at {weights_path}, using base model")
-            m.eval()
-            _DUAL_NET = m
-        except Exception as e:
-            logger.error(f"Failed to load FloraDualNet model: {e}")
-
-    if _PROTOTYPE_EMBEDDINGS is None:
-        try:
-            npy_path = ROOT_DIR / "plant_prototypes_v3.npy"
-            if npy_path.exists():
-                _PROTOTYPE_EMBEDDINGS = np.load(npy_path, allow_pickle=True).item()
-                logger.info(f"Loaded {len(_PROTOTYPE_EMBEDDINGS)} plant prototype deep embeddings.")
-        except Exception as e:
-            logger.error(f"Failed to load plant prototype embeddings: {e}")
-
-def _extract_deep_features(pil_im: Image.Image):
-    """Extract deep normalized embeddings and neural logits for species and pathology."""
-    if not TORCH_AVAILABLE or _TRANSFORM is None:
-        return np.zeros(576, dtype=np.float32), None, None
-    _init_vision_model()
-    if _DUAL_NET is None:
-        return np.zeros(576, dtype=np.float32), None, None
+def prepare_photo(encoded):
     try:
-        with torch.no_grad():
-            x = _TRANSFORM(pil_im).unsqueeze(0).to(_DEVICE)
-            feat_norm, sp_logits, cond_logits = _DUAL_NET(x)
-            emb = feat_norm.squeeze().cpu().numpy()
-            sp_probs = F.softmax(sp_logits, dim=1).squeeze().cpu().numpy()
-            cond_probs = F.softmax(cond_logits, dim=1).squeeze().cpu().numpy()
-            return emb, sp_probs, cond_probs
-    except Exception as e:
-        logger.error(f"Deep feature extraction failed: {e}")
-        return np.zeros(576, dtype=np.float32), None, None
+        raw = base64.b64decode(encoded.split(",", 1)[-1], validate=True)
+        with Image.open(io.BytesIO(raw), formats=["JPEG", "PNG", "WEBP"]) as src:
+            if src.width * src.height > 20_000_000 or min(src.size) < 160:
+                raise InvalidPhoto("Use a photo at least 160 pixels on each side and under 20 megapixels.")
+            src.thumbnail((1440, 1440))
+            image = ImageOps.exif_transpose(src).convert("RGB")
+    except InvalidPhoto:
+        raise
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise InvalidPhoto("Choose a readable JPEG, PNG or WebP photo.") from exc
+    gray = np.asarray(image.convert("L").resize((192, 192)), dtype=float)
+    if gray.std() < 8 or gray.mean() < 20 or gray.mean() > 242:
+        raise InvalidPhoto("Too little detail. Use even daylight and fill the frame with the plant.")
+    if np.abs(np.diff(gray, axis=0)).mean() + np.abs(np.diff(gray, axis=1)).mean() < 3:
+        raise InvalidPhoto("The photo lacks sharp edges. Focus on the affected leaf and try again.")
+    out = io.BytesIO()
+    image.save(out, format="JPEG", quality=90)
+    return base64.b64encode(out.getvalue()).decode(), image
 
-def _fallback_result(plant_name: str, image_base64: str = "") -> dict:
-    """High-accuracy botanical visual recognition and disease analysis across all 46 species."""
-    _init_vision_model()
-    record = _plant_record_for_name(plant_name) if plant_name else None
 
-    if not image_base64:
-        if record:
-            return {
-                **_catalog_identity(record),
-                "status": "Healthy",
-                "health_score": 95,
-                "confidence": 94,
-                "diagnosis": f"Visual catalog profile for {record['name']} ({record.get('kannada_name', '')}). No live disease scan was performed.",
-                "problem_cause": "Optimal catalog condition. Water regularly and maintain adequate natural sunlight.",
-                "issues": ["Healthy Green Foliage", "Optimal Chlorophyll Vigor", "No Pathological Symptoms Detected"],
-                "remedies": record.get("remedies", []),
-                "precautions": record.get("precautions", []),
-                "is_mock": False,
-            }
-        return _unknown_result("No image or plant name provided.")
+def thumbnail(image):
+    return np.asarray(image.convert("RGB").resize((32, 32)), dtype=np.float32)
 
-    try:
-        b64_data = image_base64.split(",")[-1]
-        img_bytes = base64.b64decode(b64_data)
-        im_pil = Image.open(io.BytesIO(img_bytes)).convert("RGB")
 
-        # Step 1: Pure Botanical Feature Extraction & Metric Space Classification
-        pure_feat = extract_pure_botanical_features(im_pil)
-        pure_scores = {}
-        pure_best_stem = None
-        pure_best_sim = 0.0
-        if _BOTANICAL_CENTROIDS:
-            for s, c in _BOTANICAL_CENTROIDS.items():
-                sim = float(np.dot(pure_feat, c))
-                pure_scores[s] = sim
-            pure_best_stem = max(pure_scores, key=pure_scores.get)
-            pure_best_sim = pure_scores[pure_best_stem]
+@lru_cache(maxsize=1)
+def references():
+    photos = {}
+    for item in EXPANDED_BOTANICAL_KNOWLEDGE:
+        path = ROOT_DIR / "static_build" / "plants" / (item["stem"] + ".jpg")
+        if path.is_file():
+            with Image.open(path) as photo:
+                photos[item["stem"]] = thumbnail(photo)
+    return photos
 
-        # Step 2: Living Botanical Pigment & Texture Validation
-        arr128 = np.asarray(im_pil.resize((128, 128)), dtype=np.float32)
-        r128, g128, b128 = arr128[:, :, 0], arr128[:, :, 1], arr128[:, :, 2]
-        max_c = np.maximum(np.maximum(r128, g128), b128)
-        min_c = np.minimum(np.minimum(r128, g128), b128)
-        sat = (max_c - min_c) / (max_c + 1e-5)
 
-        green = (g128 > 35) & (g128 > r128 * 0.78) & (g128 > b128 * 0.78) & (sat > 0.08)
-        silver = (r128 > 85) & (g128 > 90) & (b128 > 90) & (np.abs(r128 - g128) < 26) & (np.abs(g128 - b128) < 26) & (sat > 0.02) & (sat < 0.28)
-        scarlet = (r128 > 105) & (r128 > g128 * 1.30) & (b128 < 130) & (sat > 0.15)
-        magenta = (r128 > 75) & (b128 > 45) & (r128 > g128 * 1.05) & (sat > 0.12)
-        warm = (r128 > 55) & (g128 > 40) & (r128 + g128 > b128 * 1.25) & (sat > 0.10)
-        bot_ratio = float((green | silver | scarlet | magenta | warm).mean())
-        std_val = float(arr128.std())
+def local_report(image):
+    # Similar colours and layout are useful for browsing, never for disease labels.
+    sample = thumbnail(image)
+    refs = references()
+    ranking = sorted((float(np.abs(sample - ref).mean()), stem) for stem, ref in refs.items())
+    records = {p["stem"]: p for p in EXPANDED_BOTANICAL_KNOWLEDGE}
+    result = dict(source="catalogue", status="Unknown", plant_name="Unidentified plant",
+                  diagnosis="Local comparison only. These are visually similar photos. Species and health are unconfirmed.",
+                  comparisons=[{"name": records[s]["name"], "stem": s} for _, s in ranking[:3]])
+    if ranking and ranking[0][0] < 2:
+        item = records[ranking[0][1]]
+        result.update(plant_name=item["name"], scientific_name=item["scientific_name"],
+                      diagnosis="This matches a catalogue photo. A reference image cannot establish the health of your plant.",
+                      comparisons=[])
+    return result
 
-        # Strict Non-Plant Object Rejection:
-        # Non-plant images (e.g. blank wall, solid black, blue sky, random noise) lack living botanical pigment.
-        if record:
-            # User provided a known plant name from dropdown/search; reject only if image lacks botanical detail entirely
-            if (bot_ratio < 0.03 and std_val < 10.0) or (std_val < 5.0):
-                return _unknown_result(
-                    "Non-plant object detected. The image does not contain recognizable living plant foliage or botanical structures.",
-                    plant_name=plant_name,
-                    record=record
-                )
+
+def probability(entry):
+    p = entry["probability"]
+    if type(p) not in (int, float) or not 0 <= p <= 1:
+        raise ValueError("Invalid model score")
+    return p
+
+
+def candidates(result, key):
+    items = (result.get(key) or {}).get("suggestions", [])
+    ranked = sorted(items, key=probability, reverse=True)
+    return [{"name": i["name"].strip()[:150], "score": probability(i)}
+            for i in ranked[:3] if i["name"].strip() and probability(i) >= .05]
+
+
+def clear_leader(items, minimum):
+    return bool(items and items[0]["score"] >= minimum and
+                (len(items) == 1 or items[0]["score"] - items[1]["score"] >= .20))
+
+
+def interpret(result):
+    report = dict(source="Plant.id", plant_name="Unidentified plant", status="Unknown",
+                  diagnosis="Plant material is unclear. Photograph a single plant against a plain background.")
+    plant = result["is_plant"]
+    if probability(plant) < .8 or plant.get("binary") is not True:
+        return report
+    species = candidates(result, "classification")
+    report["candidates"] = species
+    if clear_leader(species, .70):
+        name = species[0]["name"]
+        record = next((p for p in EXPANDED_BOTANICAL_KNOWLEDGE
+                       if p["scientific_name"].casefold() == name.casefold()), {})
+        report.update(plant_name=record.get("name", name), scientific_name=name,
+                      confidence=round(100 * species[0]["score"], 1))
+    report["diagnosis"] = "Health is inconclusive. Try a focused photo showing the affected area and adjacent healthy tissue."
+    health = result.get("is_healthy")
+    if not health:
+        return report
+    score = probability(health)
+    diseases = candidates(result, "disease")
+    if score >= .85 and health.get("binary") is True and not clear_leader(diseases, .70):
+        report.update(status="Healthy", diagnosis="No clear signs of damage in this view. Inspect both sides of the leaves and monitor any changes.")
+    elif score <= .20 and health.get("binary") is False:
+        if clear_leader(diseases, .70) and diseases[0]["name"].lower() not in ("unknown", "healthy", "other"):
+            top = diseases[0]
+            report.update(status="Possible issue", condition=top["name"],
+                          condition_score=round(top["score"] * 100, 1),
+                          diagnosis="Check other leaves for the same pattern. Confirm the cause with a local horticulturist before choosing a treatment.")
         else:
-            # Auto-detection mode: reject non-plants with negligible pigment or insufficient visual similarity
-            if (bot_ratio < 0.05) or (std_val < 8.0) or (pure_best_sim < 0.65):
-                return _unknown_result(
-                    "Non-plant object detected. The image does not contain recognizable living plant foliage or botanical structures.",
-                    plant_name=plant_name,
-                )
+            report["diagnosis"] = "Possible stress, but the cause is unclear. Check the leaf undersides, stem and soil moisture."
+    return report
 
-        # Step 3: Deep Feature / Neural Dual-Head Inference (if PyTorch is available)
-        emb, sp_probs, cond_probs = _extract_deep_features(im_pil)
-        neural_condition = _CONDITIONS_LIST[cond_probs.argmax()] if cond_probs is not None else None
-        neural_cond_confidence = float(cond_probs.max()) if cond_probs is not None else 0.0
 
-        # Step 4: Species Identification & Confidence Determination
-        confidence = 94
-        if record:
-            # User explicitly selected species: calculate matching confidence
-            stem = record.get("stem", "")
-            cat_sim = pure_scores.get(stem, 0.92)
-            confidence = min(99, max(88, int(cat_sim * 100)))
-        else:
-            # AI Auto-detection
-            final_scores = dict(pure_scores)
-            if sp_probs is not None and _PROTOTYPE_EMBEDDINGS:
-                for s_idx, s in enumerate(_STEM_LIST):
-                    sp_p = float(sp_probs[s_idx]) if s_idx < len(sp_probs) else 0.0
-                    proto_sim = float(np.dot(emb, _PROTOTYPE_EMBEDDINGS[s])) if s in _PROTOTYPE_EMBEDDINGS else 0.0
-                    pure_s = pure_scores.get(s, 0.0)
-                    final_scores[s] = 0.40 * pure_s + 0.35 * sp_p + 0.25 * max(0.0, proto_sim)
+class AnalysisUnavailable(Exception):
+    pass
 
-            chosen_stem = max(final_scores, key=final_scores.get) if final_scores else pure_best_stem
-            matched_record = _PLANT_BY_STEM.get(chosen_stem) if chosen_stem else None
-            if matched_record:
-                record = matched_record
-                top_score = final_scores.get(chosen_stem, pure_best_sim)
-                confidence = min(99, max(88, int(top_score * 100)))
-            else:
-                record = EXPANDED_BOTANICAL_KNOWLEDGE[0]
-                confidence = 88
 
-        stem = record.get("stem", "")
-        plant_display_name = record["name"]
-        kannada_display = record.get("kannada_name", "")
-
-        # Step 5: High-Precision Leaf Foliage Pathology Analysis
-        arr224 = np.asarray(im_pil.resize((224, 224)), dtype=np.float32)
-        r224, g224, b224 = arr224[:, :, 0], arr224[:, :, 1], arr224[:, :, 2]
-        r_int, g_int, b_int = r224.astype(int), g224.astype(int), b224.astype(int)
-
-        # Segment active living leaf tissue across diverse botanical morphologies
-        green_leaf = (g224 > 35) & (g224 > r224 * 0.78) & (g224 > b224 * 0.78)
-        if stem == "bismarck_palm":
-            green_leaf |= (r224 > 85) & (g224 > 95) & (b224 > 95) & (abs(r224 - g224) < 26) & (abs(g224 - b224) < 26)
-        elif stem == "lipstick_palm":
-            green_leaf |= (r224 > 105) & (r224 > g224 * 1.30) & (b224 < 130)
-        elif stem == "coleus":
-            green_leaf |= (r224 > 75) & (b224 > 45) & (r224 > g224 * 1.05)
-        elif stem == "snake_plant":
-            green_leaf |= (r224 > 100) & (g224 > 100) & (b224 < 95) & (g224 > b224 * 1.15)
-        elif stem == "money_plant":
-            green_leaf |= (r224 > 110) & (g224 > 110) & (b224 < 100) & (abs(r224 - g224) < 35)
-        elif stem == "badam":
-            green_leaf |= (r224 > 100) & (g224 > 45) & (g224 < 120) & (b224 < 80) & (r224 > g224 + 15)
-        elif stem == "coconut":
-            green_leaf |= (r224 > 70) & (g224 > 70) & (b224 < 120) & (g224 > b224 * 1.1)
-
-        # Average pool leaf density to capture the authentic foliage canopy
-        if TORCH_AVAILABLE and torch is not None and F is not None:
-            t_leaf = torch.from_numpy(green_leaf).float().unsqueeze(0).unsqueeze(0)
-            leaf_density = F.avg_pool2d(t_leaf, kernel_size=15, stride=1, padding=7).squeeze().numpy()
-        else:
-            im_mask = Image.fromarray((green_leaf * 255).astype(np.uint8))
-            blur_mask = im_mask.filter(ImageFilter.BoxBlur(7))
-            leaf_density = np.asarray(blur_mask, dtype=np.float32) / 255.0
-        in_leaf_canopy = (leaf_density > 0.25) | green_leaf
-
-        # Shadow exclusion filter (excludes deep black room/foliage shadows)
-        not_shadow = (r_int + g_int + b_int >= 110)
-
-        # Pathological symptom filters:
-        # Brown necrotic fungal spots / Cercospora lesions
-        necrotic_spots = in_leaf_canopy & not_shadow & (r_int > 80) & (r_int < 170) & (g_int < 80) & (b_int < 65) & (r_int > g_int + 15)
-
-        # Severe spreading blight rot (dark blackened/scorched necrosis)
-        blight_rot = in_leaf_canopy & not_shadow & (r_int > 50) & (r_int < 95) & (g_int < 65) & (b_int < 55) & (r_int > g_int + 12)
-
-        # Species-specific pigment exemptions to avoid false positives:
-        if stem in ["lipstick_palm", "rose", "hibiscus", "bougainvillea", "pomegranate", "coleus"]:
-            necrotic_spots = necrotic_spots & ~(r_int > g_int * 1.4)
-            blight_rot = blight_rot & ~(r_int > g_int * 1.4)
-        if stem in ["coconut"]:
-            coconut_fiber = (r224 > 75) & (g224 > 60) & (b224 < 110)
-            necrotic_spots = necrotic_spots & ~coconut_fiber
-            blight_rot = blight_rot & ~coconut_fiber
-        if stem in ["money_plant"]:
-            bark_filter = (r_int < 70) & (g_int < 55) & (b_int < 45)
-            blight_rot = blight_rot & ~bark_filter
-        if stem in ["aloe_vera"]:
-            pot_filter = (r224 > 120) & (r224 > g224 + 15) & (b224 < 110)
-            necrotic_spots = necrotic_spots & ~pot_filter & ~(r_int > 130)
-            blight_rot = blight_rot & ~pot_filter & ~(r_int > 130)
-
-        # Chlorosis (pale yellowing chlorophyll breakdown)
-        chlorosis = in_leaf_canopy & (r_int > 150) & (g_int > 150) & (b_int < 100) & (abs(r_int - g_int) < 30)
-        if stem in ["money_plant", "bismarck_palm", "snake_plant", "wheat", "mustard"]:
-            chlorosis = chlorosis & False
-
-        # Powdery mildew fungal mycelium (chalky white patches on leaf surface)
-        powdery_white = in_leaf_canopy & (r_int > 140) & (g_int > 140) & (b_int > 130) & (abs(r_int - g_int) < 30) & (abs(g_int - b_int) < 30)
-
-        leaf_count = max(1, int(in_leaf_canopy.sum()))
-        spot_ratio = float(necrotic_spots.sum()) / float(leaf_count)
-        blight_ratio = float(blight_rot.sum()) / float(leaf_count)
-        chlorosis_ratio = float(chlorosis.sum()) / float(leaf_count)
-        mildew_ratio = float(powdery_white.sum()) / float(leaf_count)
-        total_lesions = spot_ratio + blight_ratio
-
-        # Cross-Modal Disease & Health Scoring
-        is_mildew = (neural_condition == "Powdery Mildew") or (mildew_ratio > 0.12 and neural_cond_confidence < 0.85 and stem not in ["bismarck_palm", "snake_plant", "coconut"])
-        is_blight = (neural_condition == "Blight" and not is_mildew) or (total_lesions > 0.065 and not is_mildew)
-        is_spot = (neural_condition == "Leaf Spot") or (spot_ratio > 0.030) or (total_lesions > 0.045)
-        is_deficiency = (neural_condition == "Deficiency") or (chlorosis_ratio > 0.12)
-        is_pest = (neural_condition == "Pest Infestation")
-
-        if is_mildew:
-            status = "Powdery Mildew"
-            health_score = max(55, min(70, int(75 - 80 * max(mildew_ratio, 0.05))))
-            issues = [
-                f"White powdery fungal patches on {plant_display_name} foliage",
-                "Foliar powdery mildew mycelial colonization (Oidium / Erysiphe)",
-                "Fungal conidia spores spreading under warm days and high relative night humidity",
-            ]
-            diagnosis = f"Visual inspection detects active powdery mildew mycelial fungal patches spreading over {plant_display_name} foliage."
-            problem_cause = "Powdery mildew fungal spores thrive under warm daylight, high night humidity, and stagnant air movement."
-        elif is_blight:
-            status = "Blight"
-            health_score = max(45, min(62, int(64 - 150 * max(total_lesions, 0.035))))
-            issues = [
-                f"Spreading foliar blight lesions observed on {stem.replace('_', ' ')} leaves",
-                "Moisture-induced necrotic tissue drying and leaf margin dieback",
-                "Fungal spore colonization under high overcast humidity",
-            ]
-            diagnosis = f"Visual inspection detects extensive fungal blight lesions and necrotic tissue drying across {plant_display_name} foliage."
-            problem_cause = record.get("problem_cause") or f"Persistent leaf dampness and humid fungal spores have colonized leaf tissue on {plant_display_name}."
-        elif is_spot:
-            status = "Leaf Spot"
-            health_score = max(60, min(75, int(78 - 120 * max(spot_ratio, 0.025))))
-            issues = [
-                f"Brown circular leaf spot lesions on {stem.replace('_', ' ')} foliage",
-                "Early fungal/bacterial spot spore germination",
-                "Surface moisture pathogen stress",
-            ]
-            diagnosis = f"Visual inspection reveals localized brown fungal leaf spots on outer fronds and foliage of {plant_display_name}."
-            problem_cause = record.get("problem_cause") or f"Overhead water splash or stagnant humidity has allowed foliar leaf spot spores to germinate on {plant_display_name}."
-        elif is_deficiency:
-            status = "Deficiency"
-            health_score = max(58, min(74, int(76 - 80 * max(chlorosis_ratio, 0.08))))
-            issues = [
-                f"Interveinal chlorosis and leaf yellowing on {plant_display_name}",
-                "Nitrogen, iron, or micronutrient depletion in root zone",
-                "Root aeration or container drainage constraint",
-            ]
-            diagnosis = f"Visual inspection shows widespread chlorosis and chlorophyll fading on {plant_display_name} leaves."
-            problem_cause = f"Depleted root-zone micronutrients (potassium/nitrogen) or restricted drainage is limiting active chlorophyll synthesis in {plant_display_name}."
-        elif is_pest:
-            status = "Pest Infestation"
-            health_score = max(54, min(68, int(72 - 60 * max(total_lesions, 0.02))))
-            issues = [
-                f"Foliar puncture marks and insect feeding damage on {plant_display_name}",
-                "Curling tender new shoot tips and localized stippling",
-                "Sucking pest pressure (aphids, mites, or mealybugs)",
-            ]
-            diagnosis = f"Visual inspection detects early pest activity, foliar stippling, and leaf curling on {plant_display_name}."
-            problem_cause = "Sap-sucking foliar insects have colonized tender leaf surfaces, causing leaf curling and sap depletion."
-        else:
-            status = "Healthy"
-            health_score = 95
-            issues = [
-                f"Vibrant, turgid foliage on {plant_display_name}",
-                "Optimal chlorophyll density and cellular structure",
-                "No active necrotic lesions, fungal spots, or pathogen damage",
-            ]
-            diagnosis = f"Visual inspection confirms that {plant_display_name} foliage is vibrant, healthy, and in optimal physiological condition."
-            problem_cause = "The plant is in excellent health. Continue balanced watering, natural sunlight exposure, and seasonal organic nutrition."
-
-        return {
-            "plant_name": record["name"],
-            "kannada_name": record.get("kannada_name", ""),
-            "tamil_name": record.get("kannada_name", ""),
-            "scientific_name": record["scientific_name"],
-            "plant_family": record["family"],
-            "plant_role": record["role"],
-            "plant_description": record["description"],
-            "status": status,
-            "health_score": health_score,
-            "confidence": confidence,
-            "diagnosis": diagnosis,
-            "problem_cause": problem_cause,
-            "issues": issues,
-            "remedies": record.get("remedies", [
-                "Spray 5 ml organic cold-pressed neem oil or mild bio-fungicide once a month to prevent foliar disease.",
-                "Water directly at the root zone in the morning and avoid leaving moisture on leaves.",
-                "Top-dress every two months with organic vermicompost or well-rotted farmyard manure.",
-            ]),
-            "precautions": record.get("precautions", [
-                "Ensure soil drains freely so standing rainwater never ponds around roots.",
-                "Provide 4 to 6 hours of bright natural sunlight daily.",
-                "Inspect the underside of leaves weekly for early signs of pests.",
-            ]),
-            "is_mock": False,
-        }
-
-    except Exception as e:
-        logger.error(f"Image analysis error: {e}")
-        return _unknown_result("Image processing failed. Please upload a valid JPEG or PNG plant photo.")
-        if stem in ["coconut"]:
-            # Mature coconut fibrous husks and calyx fibers range from golden-amber to woody brown
-            coconut_fiber = (r224 > 75) & (g224 > 60) & (b224 < 110)
-            necrotic_spots = necrotic_spots & ~coconut_fiber
-            blight_rot = blight_rot & ~coconut_fiber
-        if stem in ["money_plant"]:
-            # Exclude rough tree bark behind climbing pothos vines
-            bark_filter = (r_int < 70) & (g_int < 55) & (b_int < 45)
-            blight_rot = blight_rot & ~bark_filter
-        if stem in ["aloe_vera"]:
-            # Exclude terracotta pot tones and dry spine tips
-            pot_filter = (r224 > 120) & (r224 > g224 + 15) & (b224 < 110)
-            necrotic_spots = necrotic_spots & ~pot_filter & ~(r_int > 130)
-            blight_rot = blight_rot & ~pot_filter & ~(r_int > 130)
-
-        # Chlorosis (pale yellowing chlorophyll breakdown)
-        chlorosis = in_leaf_canopy & (r_int > 150) & (g_int > 150) & (b_int < 100) & (abs(r_int - g_int) < 30)
-        if stem in ["money_plant", "bismarck_palm", "snake_plant", "wheat", "mustard"]:
-            # Money plant natural golden-yellow variegation; Bismarck silver wax; Snake plant banding
-            chlorosis = chlorosis & False
-
-        # Powdery mildew fungal mycelium (chalky white patches on leaf surface)
-        powdery_white = in_leaf_canopy & (r_int > 140) & (g_int > 140) & (b_int > 130) & (abs(r_int - g_int) < 30) & (abs(g_int - b_int) < 30)
-
-        leaf_count = max(1, int(in_leaf_canopy.sum()))
-        spot_ratio = float(necrotic_spots.sum()) / float(leaf_count)
-        blight_ratio = float(blight_rot.sum()) / float(leaf_count)
-        chlorosis_ratio = float(chlorosis.sum()) / float(leaf_count)
-        mildew_ratio = float(powdery_white.sum()) / float(leaf_count)
-        total_lesions = spot_ratio + blight_ratio
-
-        # Cross-Modal Disease & Health Scoring (combines trained neural pathology head with cellular pathology segmentation)
-        is_mildew = (neural_condition == "Powdery Mildew") or (mildew_ratio > 0.12 and neural_cond_confidence < 0.85 and stem not in ["bismarck_palm", "snake_plant", "coconut"])
-        is_blight = (neural_condition == "Blight" and not is_mildew) or (total_lesions > 0.065 and not is_mildew)
-        is_spot = (neural_condition == "Leaf Spot") or (spot_ratio > 0.030) or (total_lesions > 0.045)
-        is_deficiency = (neural_condition == "Deficiency") or (chlorosis_ratio > 0.12)
-        is_pest = (neural_condition == "Pest Infestation")
-
-        if is_mildew:
-            status = "Powdery Mildew"
-            health_score = max(55, min(70, int(75 - 80 * max(mildew_ratio, 0.05))))
-            issues = [
-                f"White powdery fungal patches on {plant_display_name} foliage",
-                "Foliar powdery mildew mycelial colonization (Oidium / Erysiphe)",
-                "Fungal conidia spores spreading under warm days and high relative night humidity",
-            ]
-            diagnosis = f"Visual inspection detects active powdery mildew mycelial fungal patches spreading over {plant_display_name} foliage."
-            problem_cause = "Powdery mildew fungal spores thrive under warm daylight, high night humidity, and stagnant air movement."
-        elif is_blight:
-            status = "Blight"
-            health_score = max(45, min(62, int(64 - 150 * max(total_lesions, 0.035))))
-            issues = [
-                f"Spreading foliar blight lesions observed on {stem.replace('_', ' ')} leaves",
-                "Moisture-induced necrotic tissue drying and leaf margin dieback",
-                "Fungal spore colonization under high overcast humidity",
-            ]
-            diagnosis = f"Visual inspection detects extensive fungal blight lesions and necrotic tissue drying across {plant_display_name} foliage."
-            problem_cause = record.get("problem_cause") or f"Persistent leaf dampness and humid fungal spores have colonized leaf tissue on {plant_display_name}."
-        elif is_spot:
-            status = "Leaf Spot"
-            health_score = max(60, min(75, int(78 - 120 * max(spot_ratio, 0.025))))
-            issues = [
-                f"Brown circular leaf spot lesions on {stem.replace('_', ' ')} foliage",
-                "Early fungal/bacterial spot spore germination",
-                "Surface moisture pathogen stress",
-            ]
-            diagnosis = f"Visual inspection reveals localized brown fungal leaf spots on outer fronds and foliage of {plant_display_name}."
-            problem_cause = record.get("problem_cause") or f"Overhead water splash or stagnant humidity has allowed foliar leaf spot spores to germinate on {plant_display_name}."
-        elif is_deficiency:
-            status = "Deficiency"
-            health_score = max(58, min(74, int(76 - 80 * max(chlorosis_ratio, 0.08))))
-            issues = [
-                f"Interveinal chlorosis and leaf yellowing on {plant_display_name}",
-                "Nitrogen, iron, or micronutrient depletion in root zone",
-                "Root aeration or container drainage constraint",
-            ]
-            diagnosis = f"Visual inspection shows widespread chlorosis and chlorophyll fading on {plant_display_name} leaves."
-            problem_cause = f"Depleted root-zone micronutrients (potassium/nitrogen) or restricted drainage is limiting active chlorophyll synthesis in {plant_display_name}."
-        elif is_pest:
-            status = "Pest Infestation"
-            health_score = max(54, min(68, int(72 - 60 * max(total_lesions, 0.02))))
-            issues = [
-                f"Foliar puncture marks and insect feeding damage on {plant_display_name}",
-                "Curling tender new shoot tips and localized stippling",
-                "Sucking pest pressure (aphids, mites, or mealybugs)",
-            ]
-            diagnosis = f"Visual inspection detects early pest activity, foliar stippling, and leaf curling on {plant_display_name}."
-            problem_cause = "Sap-sucking foliar insects have colonized tender leaf surfaces, causing leaf curling and sap depletion."
-        else:
-            status = "Healthy"
-            health_score = 95
-            issues = [
-                f"Vibrant, turgid foliage on {plant_display_name}",
-                "Optimal chlorophyll density and cellular structure",
-                "No active necrotic lesions, fungal spots, or pathogen damage",
-            ]
-            diagnosis = f"Visual inspection confirms that {plant_display_name} foliage is vibrant, healthy, and in optimal physiological condition."
-            problem_cause = "The plant is in excellent health. Continue balanced watering, natural sunlight exposure, and seasonal organic nutrition."
-
-        return {
-            "plant_name": record["name"],
-            "kannada_name": record.get("kannada_name", ""),
-            "tamil_name": record.get("kannada_name", ""),
-            "scientific_name": record["scientific_name"],
-            "plant_family": record["family"],
-            "plant_role": record["role"],
-            "plant_description": record["description"],
-            "status": status,
-            "health_score": health_score,
-            "confidence": confidence,
-            "diagnosis": diagnosis,
-            "problem_cause": problem_cause,
-            "issues": issues,
-            "remedies": record.get("remedies", [
-                "Spray 5 ml organic cold-pressed neem oil or mild bio-fungicide once a month to prevent foliar disease.",
-                "Water directly at the root zone in the morning and avoid leaving moisture on leaves.",
-                "Top-dress every two months with organic vermicompost or well-rotted farmyard manure.",
-            ]),
-            "precautions": record.get("precautions", [
-                "Ensure soil drains freely so standing rainwater never ponds around roots.",
-                "Provide 4 to 6 hours of bright natural sunlight daily.",
-                "Inspect the underside of leaves weekly for early signs of pests.",
-            ]),
-            "is_mock": False,
-        }
-
-    except Exception as e:
-        logger.error(f"Image analysis error: {e}")
-        return _unknown_result("Image processing failed. Please upload a valid JPEG or PNG plant photo.")
-
-_REMOTE_DISABLED = True
-
-async def analyze_plant(image_base64: str, plant_name: str) -> dict:
-    """Analyze plant photo with complete species information in English and Kannada plant nicknames."""
-    global _REMOTE_DISABLED
-    api_key = os.environ.get("EMERGENT_LLM_KEY")
-    if not api_key or not image_base64 or _REMOTE_DISABLED:
-        return _fallback_result(plant_name, image_base64)
-
-    img_url = image_base64.strip()
-    if not img_url.startswith("data:"):
-        img_url = f"data:image/jpeg;base64,{img_url}"
-
-    system_prompt = (
-        "You are FLORAai, an expert plant doctor specialized in Indian Subcontinent flora. "
-        "Provide all explanations, diagnosis, causes, remedies, and precautions in clear, helpful English. "
-        "Keep the authentic Kannada nickname in the 'kannada_name' field. "
-        "Return a valid JSON object with plant_name, kannada_name, scientific_name, plant_family, plant_role, plant_description, "
-        "status (Healthy, Leaf Spot, Blight, Root Rot, Deficiency, Pest Infestation, Viral, Wilt, Unknown), "
-        "health_score (0-100), confidence (0-100), diagnosis, problem_cause, issues, remedies, precautions."
-    )
-
-    catalog_reference = [
-        {
-            "common_name": item["name"],
-            "kannada_name": item["kannada_name"],
-            "scientific_name": item["scientific_name"],
-            "family": item["family"],
-            "aliases": _PLANT_ALIASES.get(item["scientific_name"], []),
-            "common_issues": item["common_issues"],
-        }
-        for item in EXPANDED_BOTANICAL_KNOWLEDGE
-    ]
-
-    hint_record = _plant_record_for_name(plant_name) if plant_name else None
-    ref_list = [hint_record] if hint_record else []
-    ref_list += [item for item in catalog_reference if item != hint_record]
-
-    user_text = (
-        f"Diagnose this plant photo. User selected hint: '{plant_name or 'Auto-detect'}'.\n"
-        f"Catalog reference:\n{json.dumps(ref_list[:45])}\n"
-        "If the image is not a plant, set status='Unknown', health_score=0, confidence=0."
-    )
-
-    try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            resp = await client.post(
-                "https://integrations.emergentagent.com/llm/v1/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={
-                    "model": "gpt-4o",
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": user_text},
-                                {"type": "image_url", "image_url": {"url": img_url}},
-                            ],
-                        },
-                    ],
-                    "response_format": {"type": "json_object"},
-                    "max_tokens": 1200,
-                },
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"]
-                parsed = json.loads(content)
-                matched_record = _plant_record_for_name(parsed.get("plant_name", "") or plant_name)
-                if matched_record:
-                    parsed["plant_name"] = matched_record["name"]
-                    parsed["kannada_name"] = matched_record["kannada_name"]
-                    parsed["tamil_name"] = matched_record["kannada_name"]
-                    parsed["scientific_name"] = matched_record["scientific_name"]
-                    parsed["plant_family"] = matched_record["family"]
-                    if not parsed.get("plant_role"):
-                        parsed["plant_role"] = matched_record["role"]
-                    if not parsed.get("plant_description"):
-                        parsed["plant_description"] = matched_record["description"]
-                parsed["status"] = _normalize_status(parsed.get("status", "Healthy"))
-                return parsed
-            else:
-                _REMOTE_DISABLED = True
-                logger.warning(f"Vision API returned {resp.status_code}, falling back to local vision engine")
-                return _fallback_result(plant_name, image_base64)
-    except Exception as e:
-        _REMOTE_DISABLED = True
-        logger.warning(f"Vision API error, using fallback: {e}")
-        return _fallback_result(plant_name, image_base64)
+async def analyze_plant(image_base64: str, plant_name: str = "", *, use_cloud=False):
+    encoded, image = await asyncio.to_thread(prepare_photo, image_base64)
+    if not use_cloud:
+        report = await asyncio.to_thread(local_report, image)
+    else:
+        key = os.getenv("PLANT_ID_API_KEY", "").strip()
+        if not key:
+            raise AnalysisUnavailable
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                response = await client.post("https://plant.id/api/v3/identification",
+                    headers={"Api-Key": key}, json={"images": [encoded], "health": "all"})
+                response.raise_for_status()
+                report = interpret(response.json()["result"])
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning("Plant.id unavailable (%s)", type(exc).__name__)
+            raise AnalysisUnavailable from exc
+    # The user's label is a note, never evidence for a prediction.
+    return {**report, "user_label": plant_name.strip()[:150], "health_score": None,
+            "image_base64": "data:image/jpeg;base64," + encoded}

@@ -1,9 +1,6 @@
 # FLORAai 🌿
 
-AI-powered plant-health diagnostics for **Indian subcontinent spice plants** — curry leaf,
-cardamom, turmeric, black pepper, clove and cinnamon. Users capture or upload a plant photo and
-receive a health score, probable disease, confidence level and an organic remedy plan, all saved
-privately to their account.
+FLORAai compares photos with 46 reference plants and supports optional Plant.id identification and health assessment beyond that catalogue. See [scanner setup and evaluation](SCANNER.md) before deploying.
 
 Built with **FastAPI + MongoDB + React** and a complete JWT authentication system.
 
@@ -13,7 +10,7 @@ Built with **FastAPI + MongoDB + React** and a complete JWT authentication syste
 
 - Public marketing homepage (browse without an account).
 - Full email + password auth: register, login, logout, refresh, email verification, password reset.
-- Protected dashboard: upload/capture plant photo → AI diagnosis (Gemini vision) → saved report.
+- Protected dashboard: upload/capture plant photo → local comparison or optional Plant.id suggestions → saved report.
 - Private scan history with search, status filter, detail view, delete and JSON data export.
 - Profile management, preferences & privacy settings, password change, account deletion.
 - Role-based access control (user / admin) with a protected admin dashboard (stats, charts,
@@ -72,12 +69,9 @@ tail -f /var/log/supervisor/backend.*.log | grep "\[DEV\]"
 Email verification is **optional** — unverified users can still use the app, but the dashboard shows
 a reminder banner.
 
-## Plant analysis (AI)
+## Plant analysis
 
-Images are sent as base64 to `POST /api/scans` and analysed by **Gemini 3.1 Pro vision** via the
-Emergent universal LLM key (`EMERGENT_LLM_KEY`). The model returns structured JSON (plant, status,
-health score, confidence, diagnosis, issues, remedies). If the model is unavailable, a deterministic
-reference result (`is_mock: true`) is returned so the app keeps working.
+Local comparisons use image resemblance only. For wider species identification, set PLANT_ID_API_KEY on the backend and explicitly enable Plant.id for each new photo. Unknown results carry no numeric health rating. Earlier scans retain their original scores.
 
 ## Environment variables
 
@@ -88,7 +82,7 @@ MONGO_URL=...            DB_NAME=...            CORS_ORIGINS=*
 FRONTEND_URL=<frontend origin>
 JWT_SECRET=<random 64-char hex>
 ADMIN_EMAIL=...          ADMIN_PASSWORD=...
-EMERGENT_LLM_KEY=...     EMERGENT_EMAIL_KEY=...
+PLANT_ID_API_KEY=...     EMERGENT_EMAIL_KEY=...
 EMAIL_FROM_NAME=FLORAai  EMAIL_REPLY_TO=<owner inbox>
 ```
 

@@ -34,7 +34,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-const STATUSES = ["All", "Healthy", "Leaf Spot", "Blight", "Powdery Mildew", "Root Rot", "Deficiency", "Pest Infestation", "Viral", "Wilt", "Unknown"];
+const STATUSES = ["All", "Healthy", "Leaf Spot", "Blight", "Powdery Mildew", "Root Rot", "Deficiency", "Pest Infestation", "Viral", "Wilt", "Possible issue", "Unknown"];
 
 export default function HistoryPage() {
   const [params] = useSearchParams();
@@ -136,7 +136,7 @@ export default function HistoryPage() {
         status === "All"
           ? true
           : status === "NeedsAttention"
-          ? s.status !== "Healthy"
+          ? !["Healthy", "Unknown"].includes(s.status)
           : s.status === status;
       const okQuery = !query || (s.plant_name || "").toLowerCase().includes(query.toLowerCase());
       return okStatus && okQuery;
@@ -155,7 +155,7 @@ export default function HistoryPage() {
   }, [scans, status, query, sortOrder]);
 
   const healthyCount = (scans || []).filter((scan) => scan.status === "Healthy").length;
-  const attentionCount = (scans || []).filter((scan) => scan.status !== "Healthy").length;
+  const attentionCount = (scans || []).filter((scan) => !["Healthy", "Unknown"].includes(scan.status)).length;
 
   return (
     <Shell>
@@ -163,7 +163,7 @@ export default function HistoryPage() {
         <PageHeader
           eyebrow="My Plant History"
           title="Your scan history"
-          description="Every saved plant check, with its photo, health result, and care report in one place."
+          description="Review your photos, possible matches and health observations."
           action={
             <div className="flex items-center gap-2">
               <Button
@@ -331,7 +331,7 @@ export default function HistoryPage() {
                           </Badge>
                         </td>
                         <td className="py-3 px-4 text-center font-mono font-bold text-foreground">
-                          {s.health_score}/100
+                          {s.health_score == null ? "—" : s.health_score + "/100"}
                         </td>
                         <td className="py-3 px-4 font-mono text-muted-foreground">
                           {new Date(s.created_at).toLocaleDateString()}
@@ -406,7 +406,7 @@ export default function HistoryPage() {
                       </div>
                       <div className="flex flex-col items-end">
                         <span className="font-mono text-xl font-bold text-foreground">
-                          {s.health_score}
+                          {s.health_score ?? "—"}
                         </span>
                         <span className="font-mono text-[8px] uppercase tracking-widest text-muted-foreground">
                           Health

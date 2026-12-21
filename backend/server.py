@@ -26,7 +26,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from emailer import send_email, verification_email, reset_email, digest_email
-from plant_ai import analyze_plant, SPICE_KNOWLEDGE, EXPANDED_BOTANICAL_KNOWLEDGE
+from plant_ai import InvalidPhoto, AnalysisUnavailable, analyze_plant, SPICE_KNOWLEDGE, EXPANDED_BOTANICAL_KNOWLEDGE
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -308,7 +308,8 @@ class PasswordChange(BaseModel):
 
 class ScanIn(BaseModel):
     plant_name: Optional[str] = ""
-    image_base64: str
+    image_base64: str = Field(max_length=4_200_000)
+    use_cloud: bool = False
     notes: Optional[str] = None
 
 
@@ -693,10 +694,12 @@ async def get_plant(identifier: str):
 
 @api_router.post("/scans")
 async def create_scan(payload: ScanIn, user: dict = Depends(get_current_user)):
-    img = payload.image_base64
-    if "," in img and img.strip().startswith("data:"):
-        img = img.split(",", 1)[1]
-    result = await analyze_plant(img, payload.plant_name or "")
+    try:
+        result = await analyze_plant(payload.image_base64, payload.plant_name or "", use_cloud=payload.use_cloud)
+    except InvalidPhoto as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    except AnalysisUnavailable as exc:
+        raise HTTPException(503, detail="Plant.id is unavailable. Retry later or choose local comparison.") from exc
     scan_id = str(uuid.uuid4())
     doc = {
         "id": scan_id, "user_id": str(user["_id"]),
@@ -711,13 +714,15 @@ async def create_scan(payload: ScanIn, user: dict = Depends(get_current_user)):
         "precautions": result.get("precautions", []),
         "status": result.get("status", "Unknown"),
         "health_score": result.get("health_score", 0),
-        "confidence": result.get("confidence", 0),
+        "confidence": result.get("confidence"),
         "diagnosis": result.get("diagnosis", ""),
         "issues": result.get("issues", []),
         "remedies": result.get("remedies", []),
         "is_mock": result.get("is_mock", False),
         "notes": payload.notes,
-        "image_base64": payload.image_base64,
+        "image_base64": result["image_base64"],
+        "analysis": {key: result[key] for key in ("source", "candidates", "comparisons", "condition",
+                     "condition_score", "user_label") if key in result},
         "created_at": now_utc().isoformat(),
     }
     try:
@@ -801,7 +806,7 @@ async def admin_stats(admin: dict = Depends(require_admin)):
         total_scans = await asyncio.wait_for(db.scans.count_documents({}), timeout=1.5)
         verified = await asyncio.wait_for(db.users.count_documents({"email_verified": True, "status": {"$ne": "deleted"}}), timeout=1.5)
         by_status = {}
-        for st in ["Healthy", "Leaf Spot", "Blight", "Root Rot", "Deficiency", "Pest Infestation", "Viral", "Unknown"]:
+        for st in ["Healthy", "Leaf Spot", "Blight", "Root Rot", "Deficiency", "Pest Infestation", "Viral", "Possible issue", "Unknown"]:
             by_status[st] = await asyncio.wait_for(db.scans.count_documents({"status": st}), timeout=1.0)
         return {"total_users": max(total_users, 1), "total_admins": max(total_admins, 1), "total_scans": total_scans,
                 "verified_users": max(verified, 1), "scans_by_status": by_status}
@@ -809,7 +814,7 @@ async def admin_stats(admin: dict = Depends(require_admin)):
         total_users = max(len(set(u["email"] for u in IN_MEMORY_USERS.values())), 1)
         total_scans = len(IN_MEMORY_SCANS)
         by_status = {}
-        for st in ["Healthy", "Leaf Spot", "Blight", "Root Rot", "Deficiency", "Pest Infestation", "Viral", "Unknown"]:
+        for st in ["Healthy", "Leaf Spot", "Blight", "Root Rot", "Deficiency", "Pest Infestation", "Viral", "Possible issue", "Unknown"]:
             by_status[st] = len([s for s in IN_MEMORY_SCANS if s.get("status") == st])
         return {"total_users": total_users, "total_admins": 1, "total_scans": total_scans,
                 "verified_users": total_users, "scans_by_status": by_status}
@@ -878,6 +883,8 @@ async def admin_outbreaks(admin: dict = Depends(require_admin)):
     locmap = {}
     regions = {}
     for s in scans:
+        if s.get("status") in (None, "Unknown"):
+            continue
         uid = s.get("user_id", "")
         if uid not in locmap:
             u = await db.users.find_one({"_id": ObjectId(uid)}) if ObjectId.is_valid(uid) else None
@@ -907,6 +914,7 @@ async def send_weekly_digests():
         scans = await db.scans.find(
             {"user_id": str(u["_id"]), "created_at": {"$gte": cutoff_iso}}, {"image_base64": 0}
         ).to_list(500)
+        scans = [s for s in scans if s.get("health_score") is not None]
         if not scans:
             continue
         total = len(scans)
@@ -944,6 +952,11 @@ if not STATIC_BUILD_DIR.exists():
 @api_router.get("/")
 async def root():
     return {"message": "FLORAai API", "status": "ok", "version": "v3.1-species-detection"}
+
+
+@api_router.get("/scanner")
+async def scanner_config():
+    return {"cloud": bool(os.getenv("PLANT_ID_API_KEY", "").strip())}
 
 
 @api_router.get("/status")
