@@ -1,24 +1,17 @@
 """Run from backend with python -m unittest discover -s tests -p test_scanner.py."""
 import base64
 import io
-import os
 import unittest
 from unittest.mock import patch
 
-import httpx
+import local_models as models
+import numpy as np
 from PIL import Image
 import plant_ai as ai
 
 
 def example(stem):
     return base64.b64encode((ai.ROOT_DIR / "static_build" / "plants" / f"{stem}.jpg").read_bytes()).decode()
-
-
-def prediction():
-    return {"is_plant": {"binary": True, "probability": .99},
-            "classification": {"suggestions": [{"name": "Ginkgo biloba", "probability": .91}]},
-            "is_healthy": {"binary": False, "probability": .12},
-            "disease": {"suggestions": [{"name": "leaf spot", "probability": .76}]}}
 
 
 class ScannerTests(unittest.IsolatedAsyncioTestCase):
@@ -40,51 +33,39 @@ class ScannerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ai.InvalidPhoto):
             ai.prepare_photo("!@#")
 
-    def test_outside_catalogue(self):
-        out = ai.interpret(prediction())
-        self.assertEqual(out["plant_name"], "Ginkgo biloba")
-        self.assertEqual(out["confidence"], 91)
-        self.assertEqual(out["condition_score"], 76)
+    def test_models_load(self):
+        image = Image.open(ai.ROOT_DIR / "static_build/plants/banana.jpg").convert("RGB")
+        probs, features = models.species_features(image)
+        self.assertEqual(len(probs), len(models.SPECIES))
+        self.assertEqual(len(features), models.CENTERS.shape[1])
+        self.assertEqual(models.session("crop").get_outputs()[0].shape[-1], len(models.CONDITIONS))
 
-    def test_nonplant(self):
-        result = prediction()
-        result["is_plant"]["binary"] = False
-        self.assertNotIn("candidates", ai.interpret(result))
+    async def test_unsupported_crop(self):
+        with self.assertRaises(ai.InvalidPhoto):
+            await ai.analyze_plant(example("rose"), crop="Rose")
 
-    def test_low_support(self):
-        result = prediction()
-        result["classification"]["suggestions"][0]["probability"] = .45
-        result["disease"]["suggestions"][0]["probability"] = .5
-        out = ai.interpret(result)
-        self.assertNotIn("confidence", out)
-        self.assertNotIn("condition", out)
-        self.assertEqual(out["status"], "Unknown")
+    def test_crop_agreement(self):
+        image = Image.new("RGB", (224,224))
+        with patch.object(models, "session") as session:
+            def output(condition, value=20):
+                logits = np.zeros((1,38))
+                logits[0,models.CONDITIONS.index(["Tomato",condition])] = value
+                return [logits]
+            run = session.return_value.run
+            run.return_value = output("Late blight")
+            self.assertEqual(models.screen(image,"Tomato")["condition"], "Late blight")
+            self.assertEqual(models.screen(image,"Apple")["status"], "Unknown")
+            run.side_effect = [output("Late blight"),output("healthy")]
+            self.assertEqual(models.screen(image,"Tomato")["status"], "Unknown")
+            run.side_effect = None
+            run.return_value = output("healthy",1)
+            self.assertEqual(models.screen(image,"Tomato")["status"], "Unknown")
+            run.return_value = output("healthy")
+            self.assertEqual(models.screen(image,"Tomato")["status"], "Healthy")
 
-    def test_conflict(self):
-        result = prediction()
-        result["is_healthy"] = {"binary": True, "probability": .95}
-        self.assertEqual(ai.interpret(result)["status"], "Unknown")
-        result.pop("disease")
-        self.assertEqual(ai.interpret(result)["status"], "Healthy")
-
-    @patch.dict(os.environ, {"PLANT_ID_API_KEY": "test"})
-    async def test_opt_in_and_recovery(self):
-        with patch.object(httpx.AsyncClient, "post") as post:
-            photo = example("banana")
-            await ai.analyze_plant(photo)
-            post.assert_not_called()
-            post.side_effect = httpx.ReadTimeout("timeout")
-            with self.assertRaises(ai.AnalysisUnavailable):
-                await ai.analyze_plant(photo, use_cloud=True)
-            post.side_effect = None
-            post.return_value = httpx.Response(201, json={"result": prediction()},
-                                               request=httpx.Request("POST", "https://plant.id"))
-            report = await ai.analyze_plant(photo, "Banana", use_cloud=True)
-            self.assertEqual(report["plant_name"], "Ginkgo biloba")
-            self.assertEqual(report["user_label"], "Banana")
-            self.assertEqual(post.call_args.kwargs["json"]["health"], "all")
-
-    @patch.dict(os.environ, {"PLANT_ID_API_KEY": ""})
-    async def test_missing_key(self):
-        with self.assertRaises(ai.AnalysisUnavailable):
-            await ai.analyze_plant(example("rose"), use_cloud=True)
+    def test_abstain_on_ambiguous_species(self):
+        with patch.object(models, "species_features",return_value=(
+            np.full(len(models.SPECIES),1/len(models.SPECIES)), np.zeros(1280))):
+            report = models.identify(Image.new("RGB",(224,224)))
+            self.assertEqual(report["plant_name"],"Unidentified plant")
+            self.assertNotIn("confidence",report)

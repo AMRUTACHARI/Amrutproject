@@ -6,11 +6,11 @@ from pathlib import Path
 
 
 def evaluate(scans, labels):
-    reports = {s["id"]: s for s in scans if s.get("analysis", {}).get("source") == "Plant.id"}
+    reports = {s["id"]: s for s in scans if s.get("analysis", {}).get("mode") in ("identify", "health")}
     stats = {name: [0, 0, 0] for name in ("species", "health", "condition")}
     for row in labels:
         scan = reports[row["id"]]
-        outputs = {"species": scan.get("scientific_name"), "condition": scan["analysis"].get("condition"),
+        outputs = {"species": scan.get("scientific_name") or (scan["plant_name"] if scan["analysis"].get("match") else None), "condition": scan["analysis"].get("condition"),
                    "health": {"Healthy": "healthy", "Possible issue": "unhealthy"}.get(scan["status"])}
         for task, value in outputs.items():
             actual = row[task].strip().casefold()

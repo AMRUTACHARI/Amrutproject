@@ -4,10 +4,9 @@ import base64
 from functools import lru_cache
 import io
 import logging
-import os
 from pathlib import Path
 
-import httpx
+import local_models
 import numpy as np
 from PIL import Image, ImageOps
 from dotenv import load_dotenv
@@ -1701,72 +1700,26 @@ def references():
     return photos
 
 
-def local_report(image):
-    # Similar colours and layout are useful for browsing, never for disease labels.
+def photo_report(image, crop):
     sample = thumbnail(image)
     refs = references()
-    ranking = sorted((float(np.abs(sample - ref).mean()), stem) for stem, ref in refs.items())
-    records = {p["stem"]: p for p in EXPANDED_BOTANICAL_KNOWLEDGE}
-    result = dict(source="catalogue", status="Unknown", plant_name="Unidentified plant",
-                  diagnosis="Local comparison only. These are visually similar photos. Species and health are unconfirmed.",
-                  comparisons=[{"name": records[s]["name"], "stem": s} for _, s in ranking[:3]])
-    if ranking and ranking[0][0] < 2:
-        item = records[ranking[0][1]]
-        result.update(plant_name=item["name"], scientific_name=item["scientific_name"],
-                      diagnosis="This matches a catalogue photo. A reference image cannot establish the health of your plant.",
-                      comparisons=[])
-    return result
-
-
-def probability(entry):
-    p = entry["probability"]
-    if type(p) not in (int, float) or not 0 <= p <= 1:
-        raise ValueError("Invalid model score")
-    return p
-
-
-def candidates(result, key):
-    items = (result.get(key) or {}).get("suggestions", [])
-    ranked = sorted(items, key=probability, reverse=True)
-    return [{"name": i["name"].strip()[:150], "score": probability(i)}
-            for i in ranked[:3] if i["name"].strip() and probability(i) >= .05]
-
-
-def clear_leader(items, minimum):
-    return bool(items and items[0]["score"] >= minimum and
-                (len(items) == 1 or items[0]["score"] - items[1]["score"] >= .20))
-
-
-def interpret(result):
-    report = dict(source="Plant.id", plant_name="Unidentified plant", status="Unknown",
-                  diagnosis="Plant material is unclear. Photograph a single plant against a plain background.")
-    plant = result["is_plant"]
-    if probability(plant) < .8 or plant.get("binary") is not True:
-        return report
-    species = candidates(result, "classification")
-    report["candidates"] = species
-    if clear_leader(species, .70):
-        name = species[0]["name"]
-        record = next((p for p in EXPANDED_BOTANICAL_KNOWLEDGE
-                       if p["scientific_name"].casefold() == name.casefold()), {})
-        report.update(plant_name=record.get("name", name), scientific_name=name,
-                      confidence=round(100 * species[0]["score"], 1))
-    report["diagnosis"] = "Health is inconclusive. Try a focused photo showing the affected area and adjacent healthy tissue."
-    health = result.get("is_healthy")
-    if not health:
-        return report
-    score = probability(health)
-    diseases = candidates(result, "disease")
-    if score >= .85 and health.get("binary") is True and not clear_leader(diseases, .70):
-        report.update(status="Healthy", diagnosis="No clear signs of damage in this view. Inspect both sides of the leaves and monitor any changes.")
-    elif score <= .20 and health.get("binary") is False:
-        if clear_leader(diseases, .70) and diseases[0]["name"].lower() not in ("unknown", "healthy", "other"):
-            top = diseases[0]
-            report.update(status="Possible issue", condition=top["name"],
-                          condition_score=round(top["score"] * 100, 1),
-                          diagnosis="Check other leaves for the same pattern. Confirm the cause with a local horticulturist before choosing a treatment.")
-        else:
-            report["diagnosis"] = "Possible stress, but the cause is unclear. Check the leaf undersides, stem and soil moisture."
+    for item in EXPANDED_BOTANICAL_KNOWLEDGE:
+        ref = refs.get(item["stem"])
+        if ref is not None and np.abs(sample - ref).mean() < 2:
+            return dict(source="catalogue", status="Unknown", plant_name=item["name"],
+                        scientific_name=item["scientific_name"], kannada_name=item["kannada_name"],
+                        diagnosis="This matches a catalogue photo. Upload your own photo to run a new assessment.")
+    try:
+        report = local_models.predict(image, crop)
+    except Exception as exc:
+        logger.exception("Local model inference failed")
+        raise AnalysisUnavailable from exc
+    if report.get("match"):
+        stem = report["plant_name"].lower().replace(" ", "_")
+        stem = {"tulsi":"tulsi", "betel_nut":"areca", "amruta_balli":"giloy"}.get(stem, stem)
+        record = next((p for p in EXPANDED_BOTANICAL_KNOWLEDGE if p["stem"] == stem), None)
+        if record:
+            report["kannada_name"] = record["kannada_name"]
     return report
 
 
@@ -1774,23 +1727,10 @@ class AnalysisUnavailable(Exception):
     pass
 
 
-async def analyze_plant(image_base64: str, plant_name: str = "", *, use_cloud=False):
+async def analyze_plant(image_base64: str, plant_name: str = "", *, crop=""):
+    if crop and crop not in local_models.CROPS:
+        raise InvalidPhoto("Choose a supported crop or use plant identification.")
     encoded, image = await asyncio.to_thread(prepare_photo, image_base64)
-    if not use_cloud:
-        report = await asyncio.to_thread(local_report, image)
-    else:
-        key = os.getenv("PLANT_ID_API_KEY", "").strip()
-        if not key:
-            raise AnalysisUnavailable
-        try:
-            async with httpx.AsyncClient(timeout=20) as client:
-                response = await client.post("https://plant.id/api/v3/identification",
-                    headers={"Api-Key": key}, json={"images": [encoded], "health": "all"})
-                response.raise_for_status()
-                report = interpret(response.json()["result"])
-        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            logger.warning("Plant.id unavailable (%s)", type(exc).__name__)
-            raise AnalysisUnavailable from exc
-    # The user's label is a note, never evidence for a prediction.
+    report = await asyncio.to_thread(photo_report, image, crop)
     return {**report, "user_label": plant_name.strip()[:150], "health_score": None,
             "image_base64": "data:image/jpeg;base64," + encoded}

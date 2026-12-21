@@ -226,9 +226,9 @@ export default function Home() {
   const [selectedCategory, setSelectedCategory] = useState("all");
   const [modalSpice, setModalSpice] = useState(null);
 
-  const [cloud, setCloud] = useState(false);
+  const [crop, setCrop] = useState("");
   const [homeImage, setHomeImage] = useState(null);
-  useEffect(() => setCloud(false), [homeImage]);
+  useEffect(() => setCrop(""), [homeImage]);
   const [homeScan, setHomeScan] = useState(null);
   const [homeScanning, setHomeScanning] = useState(false);
   const [homeScanError, setHomeScanError] = useState("");
@@ -271,7 +271,7 @@ export default function Home() {
     setHomeScanning(true);
     setHomeScanError("");
     try {
-      const { data } = await api.post("/scans", { image_base64: homeImage, plant_name: "", use_cloud: cloud }, { timeout: 30000 });
+      const { data } = await api.post("/scans", { image_base64: homeImage, plant_name: "", crop }, { timeout: 30000 });
       setHomeScan(data.scan);
     } catch (err) {
       setHomeScanError(apiError(err));
@@ -449,11 +449,11 @@ export default function Home() {
               A clearer picture of plant health
             </h2>
             <p className="mt-3 text-xs sm:text-sm leading-relaxed text-muted-foreground">
-              Upload or snap a photo of any leaf, stem, or whole plant. Compare reference images or opt into Plant.id for broader identification and health suggestions when available.
+              Upload or snap a photo of any leaf, stem, or whole plant. Identify a plant, or choose a supported crop to screen a leaf for visible symptoms.
             </p>
             <div className="mt-4 flex flex-wrap gap-2 text-xs text-muted-foreground">
-              <span className="rounded-full border border-primary/10 bg-background px-3 py-1">46 reference plants</span>
-              <span className="rounded-full border border-primary/10 bg-background px-3 py-1">Photo comparison</span>
+              <span className="rounded-full border border-primary/10 bg-background px-3 py-1">40 Indian plant groups</span>
+              <span className="rounded-full border border-primary/10 bg-background px-3 py-1">11 crop health checks</span>
             </div>
           </div>
 
@@ -503,11 +503,11 @@ export default function Home() {
                 </p>
               )}
 
-              {authed && homeImage && !homeScan && <ScanMode cloud={cloud} onChange={setCloud} busy={homeScanning} />}
+              {authed && homeImage && <ScanMode crop={crop} onChange={value => { setCrop(value); setHomeScan(null); }} busy={homeScanning} />}
               {homeImage && !homeScan && (
                 <div className="mt-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                   <p className="text-xs text-muted-foreground">
-                    {authed ? "Photo ready for instant analysis." : "Sign in to run full analysis and save reports."}
+                    {authed ? "Photo ready for analysis." : "Sign in to run full analysis and save reports."}
                   </p>
                   <Button
                     onClick={scanHomeImage}
@@ -521,7 +521,7 @@ export default function Home() {
                       </>
                     ) : (
                       <>
-                        <ScanLine className="mr-2 h-4 w-4" /> {authed ? (cloud ? "Check plant health" : "Compare photo") : "Sign in to Scan"}
+                        <ScanLine className="mr-2 h-4 w-4" /> {authed ? (crop ? "Check leaf health" : "Identify plant") : "Sign in to Scan"}
                       </>
                     )}
                   </Button>
@@ -941,7 +941,7 @@ export default function Home() {
 
               <div className="rounded-2xl border border-primary/15 bg-secondary/30 p-3.5">
                 <h4 className="font-mono text-[10px] uppercase tracking-wider text-primary font-bold">
-                  Natural Photo comparison to Fix It
+                  Natural 11 crop health checks to Fix It
                 </h4>
                 <div className="mt-1.5 space-y-1">
                   {Array.isArray(modalSpice.remedies) ? (
@@ -1019,7 +1019,7 @@ export default function Home() {
               {
                 step: "03",
                 icon: Leaf,
-                title: "3. Photo comparison",
+                title: "3. 11 crop health checks",
                 subtitle: "100% natural, safe, and organic",
                 text: "Gives easy recipes like neem oil spray, proper watering, and preventive tips.",
               },

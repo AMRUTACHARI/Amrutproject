@@ -1,39 +1,21 @@
-# FLORAai scanner update
+# FLORAai local scanner
 
-This update is for AMRUTACHARI/Amrutproject at cf0e148. The ZIP contains the changed files, including the production React bundle served by FastAPI.
+The FastAPI process loads the bundled CPU models on first use. Photos are uploaded to FLORAai and saved to the signed-in user's history. The scanner never sends them to an external inference service. The web app still needs a network connection. Set a private, stable JWT_SECRET across deployments. Without it, a temporary process key expires when the process restarts. Admin seeding requires ADMIN_EMAIL and ADMIN_PASSWORD. Rotate any previously published defaults and review existing seeded accounts.
 
-## Install in a fresh checkout
+Install backend/requirements.txt under Python 3.12. Start the existing app with MongoDB and the included React build. Run the scanner tests from backend with `python -m unittest discover -s tests -p test_scanner.py`. GET /api/scanner reports the configured capabilities. A catalogue photo opens its reference entry and bypasses inference.
 
-Extract the ZIP into a separate folder. In Terminal inside the extracted folder run the following commands.
+## Models and attribution
 
-```sh
-git clone https://github.com/AMRUTACHARI/Amrutproject.git flora-test
-cd flora-test
-git switch -c scanner-update cf0e148
-cp -R ../backend ../frontend ../README.md ../SCANNER.md .
-git status --short
-```
+- [Pl@ntNet MobileNetV4 Conv S](https://huggingface.co/PlantNet/mobilenetv4-conv-s-plantclef2024/tree/119d3f3bf1ea7029e7248288b9ad5314fa02a0bc) uses 7,806 labels focused on southwestern Europe. The ONNX graph exposes a 1,280-dimensional embedding. Large weights use signed 8-bit values with per-output scales. The four flora.part files concatenate in index order. Source model and labels are distributed under Apache 2.0, included in backend/models/local/LICENSE.
+- [Indian Medicinal Plant Image Dataset, Chirag Chauhan](https://www.kaggle.com/datasets/warcoder/indian-medicinal-plant-image-dataset), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). FLORAai uses 40 normalized feature centroids derived from 3,200 photos. Some common names have been standardised. No training photos are shipped. From backend run `python train_indian_plants.py leaves.zip` with the original archive to refit, then rerun with `--evaluate` to test. Each group uses 80 training and 10 evaluation files after exact duplicate filtering and deterministic shuffling. The former synthetic training script does not supply the live model.
+- [PlantVillage MobileNetV2 by neghani](https://huggingface.co/neghani/plantvillage-mobilenetv2/tree/d33601185b32cf05b3942661b8d84ffb86dc48ec), Apache 2.0. Converted from safetensors to ONNX opset 17 with fixed 224 x 224 input and large weight tensors quantized as above. The 38 labels include healthy categories. Blueberry, raspberry and soybean have no disease examples and are excluded from health checks. Orange and squash lack a healthy class, so they can only return a possible issue or an inconclusive result.
 
-Keep any existing deployment settings private. Add PLANT_ID_API_KEY through your hosting provider's environment settings or a local backend/.env file. Get a key for plant.id with health assessment from https://www.kindwise.com/plant-id. Each opt-in photo can consume provider credits. Review the provider's pricing and photo retention terms before use. Keep the key out of frontend variables, chat and Git. Ensure JWT_SECRET, ADMIN_EMAIL and ADMIN_PASSWORD are set to private values before deployment, and configure MongoDB for persistent history. Never use the repository's default credentials in production.
+## Reading results
 
-With Docker Desktop running, create backend/.env from backend/.env.example in the fresh checkout, fill in your settings, then run `docker compose up --build backend`. Visit http://localhost:8001. The backend serves the included React build. The existing Compose configuration publishes database and web ports, so use a trusted local environment.
+Identification compares the original and mirrored photo. The Indian head requires a minimum mean cosine similarity of 0.74, a lead of 0.045 and consistent ranking. Otherwise the general model requires agreement, mean support of 0.65 and at least 0.5 in each view to name a species. Lower scores may still appear as suggestions. These thresholds do not guarantee rejection of every unfamiliar subject.
 
-For Vercel, preview the changed branch with the existing project configuration and backend settings. Check that /api/scanner returns {"cloud":true} when configured. This tests key presence only. Sign up with a test account and try a photo. Confirm the opt-in control appears and test an actual request before promoting the build. A rejected key, timeout or malformed provider response produces an error instead of a local disease prediction.
+In a file-level check of 400 held-out Indian dataset photos, 332 matched the group label, 58 were inconclusive and 10 were incorrect. Similar plants or backgrounds may occur across the split. This is not a field accuracy estimate.
 
-## Interpreting reports
+For health checks select the actual crop. A centre crop and a mirrored full view must agree with that crop and each other with scores of at least 0.90. Scores reflect the model's label preferences, not accuracy or disease severity. The source classifier performed poorly on its small external field test. In a smoke test on 15 PlantVillage examples, 14 matched their labels and one was rejected for quality. These photos may overlap training data. Never base treatment decisions on this screen alone.
 
-Local comparison shows visually similar examples based on colour and layout. Even non-plant objects may resemble a reference. The feature does not recognise novel species or assess disease. A typed label is saved separately.
-
-Cloud mode sends a resized JPEG without original EXIF metadata to Plant.id when selected. The backend stores a copy in scan history. A species needs a model score of 0.70 and a lead of 0.20 over the runner-up. A possible condition also requires a low healthy score (0.20 or less). These are provisional display thresholds, not measured accuracy. An inconclusive result should prompt another observation. A photograph cannot rule out hidden disease. No treatment is automatically prescribed.
-
-## Verify
-
-From backend, run `python -m unittest discover -s tests -p test_scanner.py` after installing requirements. These tests use local photos and simulated API responses.
-
-To measure real performance, use new, independently labelled images from separate plants, including healthy and diseased plants and species outside the catalogue. Avoid training examples and duplicate plants. Export JSON from History and create labels.csv with the columns below. Include only Plant.id scan IDs. Leave missing labels blank. Use verified scientific names, healthy or unhealthy, and standardised condition names. Review spelling and synonyms before scoring.
-
-```csv
-id,species,health,condition
-```
-
-Run `python evaluate_scans.py floraai-plant-scans.json labels.csv`. It compares exact names ignoring case, reports unanswered cases separately, and performs no uploads. Report prediction coverage alongside accuracy. No independent accuracy measurement has been completed for this release.
+To evaluate independent photos, export history JSON and prepare CSV columns id,species,health,condition with verified labels. Leave unverified fields empty. Use healthy or unhealthy for health. Run `python evaluate_scans.py export.json labels.csv` from backend. The script reports answered, correct and inconclusive counts using case-insensitive exact names.

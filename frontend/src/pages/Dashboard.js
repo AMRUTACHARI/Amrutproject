@@ -66,9 +66,9 @@ export default function Dashboard() {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const [cameraOpen, setCameraOpen] = useState(false);
-  const [cloud, setCloud] = useState(false);
+  const [crop, setCrop] = useState("");
   const [image, setImage] = useState(null);
-  useEffect(() => setCloud(false), [image]);
+  useEffect(() => setCrop(""), [image]);
   const [custom, setCustom] = useState("");
   const [plant, setPlant] = useState("");
   const [scanning, setScanning] = useState(false);
@@ -137,7 +137,7 @@ export default function Dashboard() {
       reader.onloadend = () => {
         setImage(reader.result);
         setResult(null);
-        toast.info(`Loaded photo for ${sample.label}. Ready to compare.`);
+        toast.info(`Loaded photo for ${sample.label}. Reference photo loaded.`);
       };
       reader.readAsDataURL(blob);
     } catch {
@@ -155,7 +155,7 @@ export default function Dashboard() {
     setResult(null);
     try {
       const { data } = await api.post("/scans", {
-        image_base64: image, use_cloud: cloud,
+        image_base64: image, crop,
         plant_name: plant === "Other / Auto-detect" ? "" : plant === "custom" ? custom : plant,
       }, { timeout: 30000 });
       setResult(data.scan);
@@ -355,7 +355,7 @@ export default function Dashboard() {
                           <div className="mx-4 rounded-2xl border border-accent/40 bg-background/90 px-5 py-3 text-center shadow-lg backdrop-blur-md">
                             <div className="flex items-center justify-center gap-2 text-accent font-mono text-xs uppercase tracking-wider font-semibold">
                               <Sparkles className="h-4 w-4 animate-spin" />
-                              <span>{cloud ? "Plant.id analysis" : "Comparing photos"}</span>
+                              <span>{crop ? "Checking leaf symptoms" : "Identifying plant"}</span>
                             </div>
                             <p className="mt-1 font-mono text-[11px] text-muted-foreground transition-all">
                               {scanMessages[scanStage]}
@@ -391,7 +391,7 @@ export default function Dashboard() {
                   </div>
                 )}
 
-                {image && <ScanMode cloud={cloud} onChange={setCloud} busy={scanning} />}
+                {image && <ScanMode crop={crop} onChange={value => { setCrop(value); setResult(null); }} busy={scanning} />}
                 <div className="mt-5 flex flex-col gap-3 sm:flex-row">
                   <Select disabled={scanning} value={plant} onValueChange={setPlant}>
                     <SelectTrigger className="sm:w-64 rounded-xl" data-testid="dashboard-spice-select">
@@ -429,7 +429,7 @@ export default function Dashboard() {
                     ) : (
                       <>
                         <ScanLine className="mr-2 h-4 w-4" />
-                        {cloud ? "Check plant health" : "Compare photo"}
+                        {crop ? "Check leaf health" : "Identify plant"}
                       </>
                     )}
                   </Button>
@@ -532,7 +532,7 @@ export default function Dashboard() {
                               {s.plant_name || "Plant"}
                             </p>
                             <p className="font-mono text-[10px] text-muted-foreground mt-0.5">
-                              {new Date(s.created_at).toLocaleDateString()} · {s.health_score == null ? (s.status === "Unknown" ? "Inconclusive" : s.status) : s.health_score + "/100"}
+                              {new Date(s.created_at).toLocaleDateString()} · {s.health_score == null ? (s.analysis?.mode === "identify" ? "Identification" : s.status === "Unknown" ? "Inconclusive" : s.status) : s.health_score + "/100"}
                             </p>
                           </div>
                           <Badge

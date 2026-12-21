@@ -1,6 +1,6 @@
 # FLORAai 🌿
 
-FLORAai compares photos with 46 reference plants and supports optional Plant.id identification and health assessment beyond that catalogue. See [scanner setup and evaluation](SCANNER.md) before deploying.
+FLORAai identifies plants and screens selected crop leaves using bundled ONNX models. No third-party plant API key is required. See [scanner setup and evaluation](SCANNER.md).
 
 Built with **FastAPI + MongoDB + React** and a complete JWT authentication system.
 
@@ -10,7 +10,7 @@ Built with **FastAPI + MongoDB + React** and a complete JWT authentication syste
 
 - Public marketing homepage (browse without an account).
 - Full email + password auth: register, login, logout, refresh, email verification, password reset.
-- Protected dashboard: upload/capture plant photo → local comparison or optional Plant.id suggestions → saved report.
+- Protected dashboard: upload/capture plant photo → server-side plant identification or crop screening → saved report.
 - Private scan history with search, status filter, detail view, delete and JSON data export.
 - Profile management, preferences & privacy settings, password change, account deletion.
 - Role-based access control (user / admin) with a protected admin dashboard (stats, charts,
@@ -71,7 +71,7 @@ a reminder banner.
 
 ## Plant analysis
 
-Local comparisons use image resemblance only. For wider species identification, set PLANT_ID_API_KEY on the backend and explicitly enable Plant.id for each new photo. Unknown results carry no numeric health rating. Earlier scans retain their original scores.
+Choose Identify a plant or select the known crop for leaf screening. Inconclusive matches have no numerical health rating. Previous reports retain their original source. Only configured administrator credentials are seeded. Supply a stable random JWT_SECRET for sessions shared across server instances.
 
 ## Environment variables
 
@@ -82,7 +82,7 @@ MONGO_URL=...            DB_NAME=...            CORS_ORIGINS=*
 FRONTEND_URL=<frontend origin>
 JWT_SECRET=<random 64-char hex>
 ADMIN_EMAIL=...          ADMIN_PASSWORD=...
-PLANT_ID_API_KEY=...     EMERGENT_EMAIL_KEY=...
+EMERGENT_EMAIL_KEY=...
 EMAIL_FROM_NAME=FLORAai  EMAIL_REPLY_TO=<owner inbox>
 ```
 

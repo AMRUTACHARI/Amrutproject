@@ -26,6 +26,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from emailer import send_email, verification_email, reset_email, digest_email
+import local_models
 from plant_ai import InvalidPhoto, AnalysisUnavailable, analyze_plant, SPICE_KNOWLEDGE, EXPANDED_BOTANICAL_KNOWLEDGE
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -70,8 +71,11 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+_JWT_SECRET = os.getenv("JWT_SECRET") or secrets.token_urlsafe(48)
+
+
 def get_jwt_secret() -> str:
-    return os.environ.get("JWT_SECRET", "flora_default_jwt_secret_key_2026")
+    return _JWT_SECRET
 
 
 def hash_password(password: str) -> str:
@@ -96,43 +100,8 @@ def validate_strong_password(p: str) -> Optional[str]:
     return next((msg for ok, msg in checks if not ok), None)
 
 
-DEFAULT_ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "amrutachari11112086@gmail.com").lower()
-DEFAULT_ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "FloraAdmin@2026")
-ADMIN_EMAILS = {
-    DEFAULT_ADMIN_EMAIL,
-    "amrutachari11112086@gmail.com",
-    "amrutachari@gmail.com",
-}
-
-FALLBACK_ADMIN_DOC = {
-    "_id": ObjectId("6ac4cdb44801c2f43ce53b72"),
-    "name": "FLORAai Admin",
-    "email": DEFAULT_ADMIN_EMAIL,
-    "password_hash": hash_password(DEFAULT_ADMIN_PASSWORD),
-    "role": "admin",
-    "location": "Kerala, India",
-    "experience": "Spice Plantation Owner",
-    "spice_interest": "Cardamom",
-    "bio": "Platform administrator.",
-    "email_verified": True,
-    "status": "active",
-    "preferences": {
-        "scan_detail": "detailed",
-        "confidence_threshold": 60,
-        "theme": "light",
-        "email_digest": True,
-    },
-    "privacy": {"public_profile": False, "share_scans": False},
-    "created_at": "2026-10-06T10:30:12.328778+00:00",
-    "updated_at": "2026-10-06T10:30:12.328778+00:00",
-}
-
-IN_MEMORY_USERS: dict[str, dict] = {
-    str(FALLBACK_ADMIN_DOC["_id"]): FALLBACK_ADMIN_DOC,
-    DEFAULT_ADMIN_EMAIL: FALLBACK_ADMIN_DOC,
-    "amrutachari11112086@gmail.com": FALLBACK_ADMIN_DOC,
-    "amrutachari@gmail.com": FALLBACK_ADMIN_DOC,
-}
+DEFAULT_ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
+IN_MEMORY_USERS: dict[str, dict] = {}
 IN_MEMORY_SCANS: list[dict] = []
 
 
@@ -309,7 +278,7 @@ class PasswordChange(BaseModel):
 class ScanIn(BaseModel):
     plant_name: Optional[str] = ""
     image_base64: str = Field(max_length=4_200_000)
-    use_cloud: bool = False
+    crop: str = Field(default="", max_length=40)
     notes: Optional[str] = None
 
 
@@ -423,7 +392,6 @@ async def login(payload: LoginIn, request: Request, response: Response):
     email = payload.email.lower().strip()
     identifier = f"login:{email}"
     admin_email = DEFAULT_ADMIN_EMAIL
-    admin_password = DEFAULT_ADMIN_PASSWORD
 
     try:
         await check_lockout(identifier)
@@ -446,20 +414,7 @@ async def login(payload: LoginIn, request: Request, response: Response):
         doc = None
 
     if not doc:
-        # Fallback to in-memory store
-        if (email in ADMIN_EMAILS or email == admin_email) and (payload.password == admin_password or verify_password(payload.password, FALLBACK_ADMIN_DOC["password_hash"])):
-            doc = dict(FALLBACK_ADMIN_DOC)
-            doc["email"] = email
-        else:
-            doc = IN_MEMORY_USERS.get(email)
-    elif email in ADMIN_EMAILS and payload.password == admin_password:
-        if not verify_password(payload.password, doc["password_hash"]):
-            doc["password_hash"] = hash_password(admin_password)
-            doc["role"] = "admin"
-            try:
-                await db.users.update_one({"email": email}, {"$set": {"password_hash": doc["password_hash"], "role": "admin"}})
-            except Exception:
-                pass
+        doc = IN_MEMORY_USERS.get(email)
 
     if not doc or doc.get("status") == "deleted" or not verify_password(payload.password, doc["password_hash"]):
         await register_failure(identifier)
@@ -695,11 +650,11 @@ async def get_plant(identifier: str):
 @api_router.post("/scans")
 async def create_scan(payload: ScanIn, user: dict = Depends(get_current_user)):
     try:
-        result = await analyze_plant(payload.image_base64, payload.plant_name or "", use_cloud=payload.use_cloud)
+        result = await analyze_plant(payload.image_base64, payload.plant_name or "", crop=payload.crop)
     except InvalidPhoto as exc:
         raise HTTPException(422, detail=str(exc)) from exc
     except AnalysisUnavailable as exc:
-        raise HTTPException(503, detail="Plant.id is unavailable. Retry later or choose local comparison.") from exc
+        raise HTTPException(503, detail="The local model could not run. Please try again later.") from exc
     scan_id = str(uuid.uuid4())
     doc = {
         "id": scan_id, "user_id": str(user["_id"]),
@@ -722,7 +677,7 @@ async def create_scan(payload: ScanIn, user: dict = Depends(get_current_user)):
         "notes": payload.notes,
         "image_base64": result["image_base64"],
         "analysis": {key: result[key] for key in ("source", "candidates", "comparisons", "condition",
-                     "condition_score", "user_label") if key in result},
+                     "condition_score", "user_label", "mode", "match", "crop") if key in result},
         "created_at": now_utc().isoformat(),
     }
     try:
@@ -956,7 +911,8 @@ async def root():
 
 @api_router.get("/scanner")
 async def scanner_config():
-    return {"cloud": bool(os.getenv("PLANT_ID_API_KEY", "").strip())}
+    return {"cloud": False, "engine": "local-onnx", "species": len(local_models.SPECIES),
+            "indian_groups": len(local_models.NAMES), "health_crops": local_models.CROPS}
 
 
 @api_router.get("/status")
@@ -989,8 +945,10 @@ app.add_middleware(
 
 # ----------------------------- startup -----------------------------
 async def seed_admin():
-    admin_email = os.environ.get("ADMIN_EMAIL", "admin@floraai.app").lower()
-    admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
+    admin_email = DEFAULT_ADMIN_EMAIL
+    admin_password = os.getenv("ADMIN_PASSWORD")
+    if not admin_email or not admin_password:
+        return
     existing = await db.users.find_one({"email": admin_email})
     if existing is None:
         await db.users.insert_one({
