@@ -20,7 +20,12 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import FastAPI, APIRouter, Request, Response, Depends, HTTPException, status, BackgroundTasks
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pymongo.errors import PyMongoError, DuplicateKeyError
+from pymongo import ReturnDocument, WriteConcern
+from PIL import Image
+import base64
+import io
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field, field_validator
@@ -32,9 +37,24 @@ from plant_ai import InvalidPhoto, AnalysisUnavailable, analyze_plant, SPICE_KNO
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-mongo_url = os.environ.get("MONGO_URL", "mongodb://localhost:27017")
-client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=2000)
-db = client[os.environ.get("DB_NAME", "test_database")]
+IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
+mongo_url = next((os.getenv(k, "").strip() for k in
+                  ("MONGO_URL", "MONGODB_URI", "MONGODB_URL", "MONGO_URI")
+                  if os.getenv(k, "").strip()), "")
+db_state = "starting"
+try:
+    client = AsyncIOMotorClient(mongo_url or "mongodb://127.0.0.1:27017",
+                               serverSelectionTimeoutMS=6000, connectTimeoutMS=5000,
+                               timeoutMS=10000, maxPoolSize=8, maxIdleTimeMS=60000)
+    db = client.get_default_database(default=os.getenv("DB_NAME") or "test_database")
+    if os.getenv("DB_NAME"):
+        db = client[os.environ["DB_NAME"].strip()]
+    db = db.with_options(write_concern=WriteConcern(w="majority"))
+    if IS_VERCEL and (not mongo_url or re.match(r"mongodb://(?:localhost|127[.]0[.]0[.]1)(:|/|$)", mongo_url)):
+        db_state = "unconfigured"
+except (PyMongoError, ValueError, TypeError):
+    db_state = "configuration_error"
+    client = db = None
 
 JWT_ALGORITHM = "HS256"
 ACCESS_MINUTES = 15
@@ -42,12 +62,26 @@ REFRESH_DAYS = 7
 MAX_FAILED = 5
 LOCKOUT_MINUTES = 15
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:3000")
-IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "true" if IS_VERCEL else "false").lower() in ("true", "1")
 COOKIE_SAMESITE = os.environ.get("COOKIE_SAMESITE", "lax")
 
 app = FastAPI(title="FLORAai API")
-api_router = APIRouter()
+
+
+async def storage_required(request: Request, response: Response):
+    path = request.url.path
+    if path in {"/api/", "/api/status", "/api/scanner", "/api/spices", "/api/plants"} or path.startswith("/api/plants/"):
+        return
+    response.headers["Cache-Control"] = "private, no-store"
+    if path in {"/api/auth/me", "/api/auth/refresh"} and not (
+        request.cookies.get("access_token") or request.cookies.get("refresh_token") or
+        request.headers.get("Authorization")
+    ):
+        raise HTTPException(401, "Please sign in.")
+    await ensure_database()
+
+
+api_router = APIRouter(dependencies=[Depends(storage_required)])
 
 
 # ----------------------------- helpers -----------------------------
@@ -71,10 +105,12 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-_JWT_SECRET = os.getenv("JWT_SECRET") or secrets.token_urlsafe(48)
+_JWT_SECRET = os.getenv("JWT_SECRET") or None
 
 
 def get_jwt_secret() -> str:
+    if not _JWT_SECRET:
+        raise HTTPException(503, "Account storage is temporarily unavailable.")
     return _JWT_SECRET
 
 
@@ -91,6 +127,7 @@ def verify_password(plain: str, hashed: str) -> bool:
 
 def validate_strong_password(p: str) -> Optional[str]:
     checks = [
+        (len(p.encode()) <= 72, "Password must be at most 72 bytes."),
         (len(p) >= 8, "Password must be at least 8 characters long."),
         (re.search(r"[A-Z]", p), "Password must contain an uppercase letter."),
         (re.search(r"[a-z]", p), "Password must contain a lowercase letter."),
@@ -101,12 +138,10 @@ def validate_strong_password(p: str) -> Optional[str]:
 
 
 DEFAULT_ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
-IN_MEMORY_USERS: dict[str, dict] = {}
-IN_MEMORY_SCANS: list[dict] = []
 
 
-def create_access_token(user_id: str, email: str, role: str) -> str:
-    payload = {"sub": user_id, "email": email, "role": role,
+def create_access_token(user_id: str, email: str, role: str, jti: str) -> str:
+    payload = {"sub": user_id, "email": email, "role": role, "jti": jti,
                "exp": now_utc() + timedelta(minutes=ACCESS_MINUTES), "type": "access"}
     return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
 
@@ -117,11 +152,11 @@ def create_refresh_token(user_id: str, jti: str) -> str:
     return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
 
 
-def set_auth_cookies(response: Response, access: str, refresh: str):
+def set_auth_cookies(response: Response, access: str, refresh: str, remember: bool):
     response.set_cookie("access_token", access, httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE,
                         max_age=ACCESS_MINUTES * 60, path="/")
     response.set_cookie("refresh_token", refresh, httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE,
-                        max_age=REFRESH_DAYS * 86400, path="/")
+                        max_age=REFRESH_DAYS * 86400 if remember else None, path="/")
 
 
 def clear_auth_cookies(response: Response):
@@ -183,18 +218,14 @@ async def get_current_user(request: Request) -> dict:
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid authentication token.")
     
-    uid = str(payload.get("sub", ""))
-    email = str(payload.get("email", "")).lower()
-
-    doc = None
-    try:
-        doc = await asyncio.wait_for(db.users.find_one({"_id": ObjectId(uid)}), timeout=1.5)
-    except Exception:
-        doc = None
-
-    if not doc:
-        doc = IN_MEMORY_USERS.get(uid) or IN_MEMORY_USERS.get(email)
-
+    uid = payload.get("sub")
+    if not ObjectId.is_valid(uid) or not payload.get("jti"):
+        raise HTTPException(401, "Please sign in again.")
+    live = await db.sessions.find_one({"user_id": uid, "jti": payload["jti"], "revoked": False})
+    if not live or to_aware(live["expires_at"]) <= now_utc():
+        raise HTTPException(401, "Session expired. Please sign in again.")
+    request.state.session_id = payload["jti"]
+    doc = await db.users.find_one({"_id": ObjectId(uid)})
     if not doc or doc.get("status") == "deleted":
         raise HTTPException(status_code=401, detail="Account not found.")
     return doc
@@ -295,55 +326,40 @@ class RoleUpdate(BaseModel):
 
 # ----------------------------- brute force -----------------------------
 async def check_lockout(identifier: str):
-    try:
-        rec = await asyncio.wait_for(db.login_attempts.find_one({"identifier": identifier}), timeout=1.0)
-        if rec and rec.get("lock_until"):
-            lock_until = to_aware(rec["lock_until"])
-            if lock_until > now_utc():
-                mins = int((lock_until - now_utc()).total_seconds() // 60) + 1
-                raise HTTPException(status_code=429,
-                                    detail=f"Too many failed attempts. Try again in {mins} minute(s).")
-    except HTTPException:
-        raise
-    except Exception:
-        pass
+    rec = await db.login_attempts.find_one({"identifier": identifier})
+    if rec and rec.get("lock_until") and to_aware(rec["lock_until"]) > now_utc():
+        raise HTTPException(429, "Too many attempts. Try again later.")
 
 
 async def register_failure(identifier: str):
-    try:
-        rec = await asyncio.wait_for(db.login_attempts.find_one({"identifier": identifier}), timeout=1.0)
-        count = (rec.get("count", 0) if rec else 0) + 1
-        update = {"identifier": identifier, "count": count, "updated_at": now_utc().isoformat()}
-        if count >= MAX_FAILED:
-            update["lock_until"] = (now_utc() + timedelta(minutes=LOCKOUT_MINUTES)).isoformat()
-            update["count"] = 0
-        await asyncio.wait_for(db.login_attempts.update_one({"identifier": identifier}, {"$set": update}, upsert=True), timeout=1.0)
-    except Exception:
-        pass
+    rec = await db.login_attempts.find_one_and_update(
+        {"identifier": identifier}, {"$inc": {"count": 1}}, upsert=True,
+        return_document=ReturnDocument.AFTER)
+    if rec["count"] >= MAX_FAILED:
+        await db.login_attempts.update_one({"identifier": identifier}, {"$set": {
+            "count": 0, "lock_until": now_utc() + timedelta(minutes=LOCKOUT_MINUTES)}})
 
 
-async def clear_failures(identifier: str):
-    try:
-        await asyncio.wait_for(db.login_attempts.delete_one({"identifier": identifier}), timeout=1.0)
-    except Exception:
-        pass
+async def issue_session(doc, request, response, action, remember=True):
+    uid, jti = str(doc["_id"]), str(uuid.uuid4())
+    await db.sessions.insert_one({
+        "jti": jti, "user_id": uid, "revoked": False,
+        "expires_at": now_utc() + timedelta(days=REFRESH_DAYS), "created_at": now_utc().isoformat()})
+    access = create_access_token(uid, doc["email"], doc.get("role", "user"), jti)
+    set_auth_cookies(response, access, create_refresh_token(uid, jti), remember)
+    response.headers["Cache-Control"] = "no-store"
+    await audit(action, uid, request)
+    return {"user": public_user(doc), "token": access, "message": "Signed in."}
 
 
-# ----------------------------- auth routes -----------------------------
 @api_router.post("/auth/register")
 async def register(payload: RegisterIn, request: Request, response: Response):
     if payload.password != payload.confirm_password:
         raise HTTPException(status_code=400, detail="Passwords do not match.")
     email = payload.email.lower().strip()
     
-    existing = None
-    try:
-        existing = await asyncio.wait_for(db.users.find_one({"email": email}), timeout=1.5)
-    except Exception:
-        existing = IN_MEMORY_USERS.get(email)
-
-    if existing:
-        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    if email == DEFAULT_ADMIN_EMAIL or await db.users.find_one({"email": email}, {"_id": 1}):
+        raise HTTPException(409, "An account with this email already exists.")
 
     user_id = ObjectId()
     doc = {
@@ -360,84 +376,28 @@ async def register(payload: RegisterIn, request: Request, response: Response):
     }
     
     try:
-        await asyncio.wait_for(db.users.insert_one(doc), timeout=1.5)
-    except Exception as e:
-        logger.warning(f"Could not persist registered user to MongoDB: {e}")
-
-    # Register in memory as resilient fallback
-    IN_MEMORY_USERS[str(user_id)] = doc
-    IN_MEMORY_USERS[email] = doc
-
-    uid = str(user_id)
-    jti = str(uuid.uuid4())
+        await db.users.insert_one(doc)
+    except DuplicateKeyError:
+        raise HTTPException(409, "An account with this email already exists.")
     try:
-        await asyncio.wait_for(
-            db.sessions.insert_one({"jti": jti, "user_id": uid, "revoked": False,
-                                  "expires_at": now_utc() + timedelta(days=REFRESH_DAYS),
-                                  "created_at": now_utc().isoformat()}),
-            timeout=1.0
-        )
-    except Exception:
-        pass
-
-    access = create_access_token(uid, email, "user")
-    refresh = create_refresh_token(uid, jti)
-    set_auth_cookies(response, access, refresh)
-    await audit("register", uid, request)
-    return {"user": public_user(doc), "token": access, "message": "Account created successfully."}
+        return await issue_session(doc, request, response, "register")
+    except PyMongoError:
+        raise HTTPException(503, "Your account was saved. Please sign in again shortly.")
 
 
 @api_router.post("/auth/login")
 async def login(payload: LoginIn, request: Request, response: Response):
     email = payload.email.lower().strip()
     identifier = f"login:{email}"
-    admin_email = DEFAULT_ADMIN_EMAIL
-
-    try:
-        await check_lockout(identifier)
-    except HTTPException:
-        raise
-    except Exception:
-        pass
-
-    doc = None
-    try:
-        doc = await asyncio.wait_for(db.users.find_one({"email": email}), timeout=1.5)
-        if not doc and email == admin_email:
-            try:
-                await seed_admin()
-                doc = await asyncio.wait_for(db.users.find_one({"email": email}), timeout=1.5)
-            except Exception:
-                pass
-    except Exception as e:
-        logger.warning(f"Database query error during login: {e}")
-        doc = None
-
-    if not doc:
-        doc = IN_MEMORY_USERS.get(email)
+    await check_lockout(identifier)
+    doc = await db.users.find_one({"email": email})
 
     if not doc or doc.get("status") == "deleted" or not verify_password(payload.password, doc["password_hash"]):
         await register_failure(identifier)
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
-    await clear_failures(identifier)
-    uid = str(doc["_id"])
-    jti = str(uuid.uuid4())
-    try:
-        await asyncio.wait_for(
-            db.sessions.insert_one({"jti": jti, "user_id": uid, "revoked": False,
-                                  "expires_at": now_utc() + timedelta(days=REFRESH_DAYS),
-                                  "created_at": now_utc().isoformat()}),
-            timeout=1.0
-        )
-    except Exception as e:
-        logger.info(f"Session recording in DB skipped: {e}")
-
-    access = create_access_token(uid, email, doc.get("role", "user"))
-    refresh = create_refresh_token(uid, jti)
-    set_auth_cookies(response, access, refresh)
-    await audit("login", uid, request)
-    return {"user": public_user(doc), "token": access, "message": "Logged in successfully."}
+    await db.login_attempts.delete_one({"identifier": identifier})
+    return await issue_session(doc, request, response, "login", payload.remember)
 
 
 @api_router.post("/auth/refresh")
@@ -453,13 +413,13 @@ async def refresh_token(request: Request, response: Response):
         raise HTTPException(status_code=401, detail="Session expired. Please log in again.")
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid refresh token.")
-    sess = await db.sessions.find_one({"jti": payload.get("jti")})
-    if not sess or sess.get("revoked"):
+    sess = await db.sessions.find_one({"jti": payload.get("jti"), "user_id": payload.get("sub")})
+    if not sess or sess.get("revoked") or to_aware(sess["expires_at"]) <= now_utc():
         raise HTTPException(status_code=401, detail="Session is no longer valid.")
     doc = await db.users.find_one({"_id": ObjectId(payload["sub"])})
     if not doc or doc.get("status") == "deleted":
         raise HTTPException(status_code=401, detail="Account not found.")
-    access = create_access_token(str(doc["_id"]), doc["email"], doc.get("role", "user"))
+    access = create_access_token(str(doc["_id"]), doc["email"], doc.get("role", "user"), sess["jti"])
     response.set_cookie("access_token", access, httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE,
                         max_age=ACCESS_MINUTES * 60, path="/")
     return {"message": "Token refreshed."}
@@ -573,6 +533,7 @@ async def change_password(payload: PasswordChange, request: Request, user: dict 
     await db.users.update_one({"_id": user["_id"]},
                               {"$set": {"password_hash": hash_password(payload.new_password),
                                         "updated_at": now_utc().isoformat()}})
+    await db.sessions.update_many({"user_id": str(user["_id"]), "jti": {"$ne": request.state.session_id}}, {"$set": {"revoked": True}})
     await audit("password_change", str(user["_id"]), request)
     return {"message": "Password updated successfully."}
 
@@ -615,6 +576,8 @@ async def list_spices():
 async def list_plants():
     """Retrieve full botanical catalog from the database."""
     try:
+        if db_state != "ready":
+            return {"plants": EXPANDED_BOTANICAL_KNOWLEDGE, "count": len(EXPANDED_BOTANICAL_KNOWLEDGE)}
         plants = await db.plants.find({}, {"_id": 0}).sort("name", 1).to_list(100)
         if not plants:
             plants = EXPANDED_BOTANICAL_KNOWLEDGE
@@ -680,130 +643,58 @@ async def create_scan(payload: ScanIn, user: dict = Depends(get_current_user)):
                      "condition_score", "user_label", "mode", "match", "crop") if key in result},
         "created_at": now_utc().isoformat(),
     }
-    try:
-        await asyncio.wait_for(db.scans.insert_one(doc), timeout=1.5)
-    except Exception as e:
-        logger.warning(f"Could not persist scan to MongoDB: {e}")
-
-    IN_MEMORY_SCANS.insert(0, dict(doc))
-    doc_copy = dict(doc)
-    doc_copy.pop("_id", None)
-    return {"scan": doc_copy}
+    with Image.open(io.BytesIO(base64.b64decode(doc["image_base64"].split(",")[-1]))) as image:
+        image.thumbnail((128,128))
+        stream = io.BytesIO()
+        image.save(stream, "JPEG", quality=72)
+        doc["thumbnail"] = "data:image/jpeg;base64," + base64.b64encode(stream.getvalue()).decode()
+    await db.scans.insert_one(doc)
+    doc.pop("_id", None)
+    return {"scan": doc}
 
 
 @api_router.get("/scans")
 async def list_scans(user: dict = Depends(get_current_user)):
-    user_id_str = str(user["_id"])
-    try:
-        scans = await asyncio.wait_for(
-            db.scans.find({"user_id": user_id_str}).sort("created_at", -1).to_list(500),
-            timeout=1.5
-        )
-        for s in scans:
-            s["_id"] = str(s["_id"])
-        if scans:
-            return {"scans": scans}
-    except Exception as e:
-        logger.warning(f"Could not read scans from MongoDB: {e}")
-
-    filtered = [dict(s) for s in IN_MEMORY_SCANS if str(s.get("user_id")) == user_id_str]
-    for s in filtered:
-        s.pop("_id", None)
-    return {"scans": filtered}
+    rows = await db.scans.find({"user_id": str(user["_id"])},
+        {"_id": 0, "image_base64": 0}).sort([("created_at", -1), ("_id", -1)]).to_list(500)
+    for row in rows:
+        row["image_base64"] = row.pop("thumbnail", None)
+    return {"scans": rows}
 
 
 @api_router.get("/scans/{scan_id}")
 async def get_scan(scan_id: str, user: dict = Depends(get_current_user)):
-    try:
-        doc = await asyncio.wait_for(
-            db.scans.find_one({"id": scan_id, "user_id": str(user["_id"])}),
-            timeout=1.5
-        )
-        if doc:
-            doc["_id"] = str(doc["_id"])
-            return {"scan": doc}
-    except Exception:
-        pass
-
-    doc = next((dict(s) for s in IN_MEMORY_SCANS if s.get("id") == scan_id and str(s.get("user_id")) == str(user["_id"])), None)
+    doc = await db.scans.find_one({"id": scan_id, "user_id": str(user["_id"])}, {"_id": 0})
     if not doc:
-        raise HTTPException(status_code=404, detail="Scan not found.")
-    doc.pop("_id", None)
+        raise HTTPException(404, "Scan not found.")
     return {"scan": doc}
 
 
 @api_router.delete("/scans/{scan_id}")
 async def delete_scan(scan_id: str, user: dict = Depends(get_current_user)):
-    try:
-        res = await asyncio.wait_for(
-            db.scans.delete_one({"id": scan_id, "user_id": str(user["_id"])}),
-            timeout=1.5
-        )
-        if res.deleted_count > 0:
-            return {"message": "Scan deleted."}
-    except Exception:
-        pass
-
-    global IN_MEMORY_SCANS
-    initial_len = len(IN_MEMORY_SCANS)
-    IN_MEMORY_SCANS = [s for s in IN_MEMORY_SCANS if not (s.get("id") == scan_id and str(s.get("user_id")) == str(user["_id"]))]
-    if len(IN_MEMORY_SCANS) < initial_len:
-        return {"message": "Scan deleted."}
-    raise HTTPException(status_code=404, detail="Scan not found.")
+    res = await db.scans.delete_one({"id": scan_id, "user_id": str(user["_id"])})
+    if not res.deleted_count:
+        raise HTTPException(404, "Scan not found.")
+    return {"message": "Scan deleted."}
 
 
-# ----------------------------- admin routes -----------------------------
 @api_router.get("/admin/stats")
 async def admin_stats(admin: dict = Depends(require_admin)):
-    try:
-        total_users = await asyncio.wait_for(db.users.count_documents({"status": {"$ne": "deleted"}}), timeout=1.5)
-        total_admins = await asyncio.wait_for(db.users.count_documents({"role": "admin", "status": {"$ne": "deleted"}}), timeout=1.5)
-        total_scans = await asyncio.wait_for(db.scans.count_documents({}), timeout=1.5)
-        verified = await asyncio.wait_for(db.users.count_documents({"email_verified": True, "status": {"$ne": "deleted"}}), timeout=1.5)
-        by_status = {}
-        for st in ["Healthy", "Leaf Spot", "Blight", "Root Rot", "Deficiency", "Pest Infestation", "Viral", "Possible issue", "Unknown"]:
-            by_status[st] = await asyncio.wait_for(db.scans.count_documents({"status": st}), timeout=1.0)
-        return {"total_users": max(total_users, 1), "total_admins": max(total_admins, 1), "total_scans": total_scans,
-                "verified_users": max(verified, 1), "scans_by_status": by_status}
-    except Exception:
-        total_users = max(len(set(u["email"] for u in IN_MEMORY_USERS.values())), 1)
-        total_scans = len(IN_MEMORY_SCANS)
-        by_status = {}
-        for st in ["Healthy", "Leaf Spot", "Blight", "Root Rot", "Deficiency", "Pest Infestation", "Viral", "Possible issue", "Unknown"]:
-            by_status[st] = len([s for s in IN_MEMORY_SCANS if s.get("status") == st])
-        return {"total_users": total_users, "total_admins": 1, "total_scans": total_scans,
-                "verified_users": total_users, "scans_by_status": by_status}
+    active = {"status": {"$ne": "deleted"}}
+    grouped = db.scans.aggregate([{"$group": {"_id": "$status", "n": {"$sum": 1}}}])
+    counts = {r["_id"]: r["n"] async for r in grouped}
+    return {"total_users": await db.users.count_documents(active),
+            "total_admins": await db.users.count_documents({**active, "role": "admin"}),
+            "verified_users": await db.users.count_documents({**active, "email_verified": True}),
+            "total_scans": sum(counts.values()), "scans_by_status": counts}
 
 
 @api_router.get("/admin/users")
 async def admin_users(admin: dict = Depends(require_admin)):
-    try:
-        users = await asyncio.wait_for(db.users.find({}).sort("created_at", -1).to_list(100), timeout=1.5)
-        if users:
-            out = []
-            for u in users:
-                pu = public_user(u)
-                pu["scan_count"] = 0
-                out.append(pu)
-            return {"users": out}
-    except Exception:
-        pass
-
-    seen = set()
-    out = []
-    for u in IN_MEMORY_USERS.values():
-        if u["email"] not in seen:
-            seen.add(u["email"])
-            pu = public_user(u)
-            pu["scan_count"] = len([s for s in IN_MEMORY_SCANS if str(s.get("user_id")) == str(u["_id"])])
-            out.append(pu)
-    return {"users": out}
-    out = []
-    for u in users:
-        pu = public_user(u)
-        pu["scan_count"] = await db.scans.count_documents({"user_id": str(u["_id"])})
-        out.append(pu)
-    return {"users": out}
+    users = await db.users.find({"status": {"$ne": "deleted"}}).sort("created_at", -1).to_list(100)
+    grouped = db.scans.aggregate([{"$group": {"_id": "$user_id", "n": {"$sum": 1}}}])
+    counts = {r["_id"]: r["n"] async for r in grouped}
+    return {"users": [{**public_user(u), "scan_count": counts.get(str(u["_id"]), 0)} for u in users]}
 
 
 @api_router.patch("/admin/users/{user_id}/role")
@@ -916,15 +807,26 @@ async def scanner_config():
 
 
 @api_router.get("/status")
-async def api_status():
-    return {"message": "FLORAai API", "status": "ok", "version": "v3.1-species-detection"}
+async def api_status(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    state = db_state
+    try:
+        await ensure_database()
+        await db.command("ping")
+        state = "ready"
+    except HTTPException:
+        state = db_state
+    except PyMongoError:
+        state = "unavailable"
+    return {"message": "FLORAai API", "status": "ok" if state == "ready" else "degraded",
+            "storage": state, "version": "v4.1-persistent-sessions"}
 
 
 # Mount API router strictly under /api prefix to avoid route collisions with frontend SPA & static assets
 app.include_router(api_router, prefix="/api")
 
 cors_origins_env = os.environ.get("CORS_ORIGINS", "")
-configured_origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
+configured_origins = [o.strip() for o in cors_origins_env.split(",") if o.strip() and o.strip() != "*"]
 
 app.add_middleware(
     CORSMiddleware,
@@ -936,7 +838,7 @@ app.add_middleware(
         "http://127.0.0.1:8001",
         *configured_origins,
     ],
-    allow_origin_regex=r"^https?://([a-zA-Z0-9-]+\.)*vercel\.app$",
+
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -995,32 +897,63 @@ async def seed_plants():
     logger.info(f"Seeded and synchronized {count} botanical species in MongoDB database.")
 
 
-@app.on_event("startup")
-async def on_startup():
-    try:
+_init_lock = asyncio.Lock()
+
+
+async def ensure_database():
+    global db_state, _JWT_SECRET
+    if db_state == "ready":
+        return
+    if db_state in {"unconfigured", "configuration_error"}:
+        raise HTTPException(503, "Account storage is not configured. Contact the site owner.")
+    async with _init_lock:
+        if db_state == "ready":
+            return
         await db.users.create_index("email", unique=True)
         await db.sessions.create_index("jti", unique=True)
         await db.sessions.create_index("user_id")
+        await db.sessions.create_index("expires_at", expireAfterSeconds=0)
+        await db.scans.create_index([("user_id", 1), ("created_at", -1), ("_id", -1)])
+        await db.scans.create_index("id", unique=True)
+        await db.login_attempts.create_index("identifier", unique=True)
+        if not _JWT_SECRET:
+            # All instances use the same randomly generated value, even on simultaneous starts.
+            config = await db.app_config.find_one_and_update(
+                {"_id": "session-signing-v1"}, {"$setOnInsert": {"value": secrets.token_urlsafe(48)}},
+                upsert=True, return_document=ReturnDocument.AFTER)
+            _JWT_SECRET = config["value"]
+        await seed_admin()
+        db_state = "ready"
+
+
+@app.exception_handler(PyMongoError)
+async def database_error(request, exc):
+    logger.warning("Database unavailable (%s)", type(exc).__name__)
+    return JSONResponse({"detail": "Storage is unavailable. Check your account or history before retrying."},
+                        status_code=503, headers={"Cache-Control": "no-store"})
+
+
+@app.on_event("startup")
+async def on_startup():
+    try:
+        await ensure_database()
         await db.password_reset_tokens.create_index("token", unique=True)
         await db.password_reset_tokens.create_index("expires_at", expireAfterSeconds=86400)
         await db.email_verification_tokens.create_index("token", unique=True)
         await db.email_verification_tokens.create_index("expires_at", expireAfterSeconds=172800)
-        await db.login_attempts.create_index("identifier", unique=True)
-        await db.scans.create_index("user_id")
-        await db.scans.create_index("id", unique=True)
         await db.cron_runs.create_index("at", expireAfterSeconds=604800)
         await db.plants.create_index("stem", unique=True)
         await db.plants.create_index("name")
-        await seed_admin()
-        await seed_plants()
-        logger.info("FLORAai backend ready.")
-    except Exception as e:
-        logger.warning(f"Startup database initialization deferred or failed: {e}")
+        if not IS_VERCEL:
+            await seed_plants()
+    except (HTTPException, PyMongoError) as exc:
+        logger.warning("Database setup pending (%s)", type(exc).__name__)
 
 
 @app.on_event("shutdown")
 async def shutdown():
-    client.close()
+    if client is not None:
+        client.close()
 
 
 # ----------------------------- SPA Frontend Static Serving -----------------------------

@@ -17,10 +17,18 @@ function FullScreenLoader() {
   );
 }
 
+function RetrySession({ retry }) {
+  return <div className="mx-auto mt-32 max-w-sm space-y-4 p-6 text-center">
+    <p>We couldn’t check your session. Please try again shortly.</p>
+    <button className="rounded-full bg-primary px-6 py-2 text-primary-foreground" onClick={retry}>Retry</button>
+  </div>;
+}
+
 export function ProtectedRoute({ children }) {
-  const { user, loading } = useAuth();
+  const { user, loading, sessionError, refreshUser } = useAuth();
   const location = useLocation();
   if (loading) return <FullScreenLoader />;
+  if (sessionError) return <RetrySession retry={refreshUser} />;
   if (!user) {
     return <Navigate to="/login" state={{ from: location.pathname }} replace />;
   }
@@ -28,9 +36,10 @@ export function ProtectedRoute({ children }) {
 }
 
 export function AdminRoute({ children }) {
-  const { user, loading } = useAuth();
+  const { user, loading, sessionError, refreshUser } = useAuth();
   const location = useLocation();
   if (loading) return <FullScreenLoader />;
+  if (sessionError) return <RetrySession retry={refreshUser} />;
   if (!user) return <Navigate to="/login" state={{ from: location.pathname }} replace />;
   if (user.role !== "admin") return <Navigate to="/dashboard" replace />;
   return children;

@@ -42,11 +42,11 @@ PATCH  /api/admin/users/{id}/role
 - **Passwords**: bcrypt hashing; strong-password rule (8+ chars, upper, lower, digit, special),
   enforced on both frontend and backend.
 - **Tokens**: short-lived JWT access token (15 min) + refresh token (7 days), both stored as
-  `httpOnly`, `Secure`, `SameSite=None` cookies (never exposed to JS or URLs). Frontend auto-refreshes
+  `httpOnly`, `Secure`, `SameSite=Lax` cookies by default on Vercel. Frontend auto-refreshes
   on 401.
 - **Sessions**: refresh tokens are backed by a `sessions` collection — logout, password reset and
   account deletion revoke sessions server-side (token invalidation).
-- **Brute force**: 5 failed logins per IP+email trigger a 15-minute lockout (`login_attempts`).
+- **Brute force**: 5 failed logins per email trigger a 15-minute lockout (`login_attempts`).
 - **Account enumeration**: login and forgot-password return generic responses; forgot-password
   always says "if an account exists…".
 - **RBAC**: admin routes require `role=admin`; frontend `AdminRoute` guards the UI, backend
@@ -55,19 +55,13 @@ PATCH  /api/admin/users/{id}/role
 - **Input validation**: Pydantic models validate all request bodies; CORS restricted to the
   configured frontend origin with credentials.
 
-## Email verification (optional but documented)
+## Persistent accounts on Vercel
 
-Transactional email uses Emergent's managed **Resend** integration (no Resend key required — the
-platform owns the provider account). On registration a 24h verification link is emailed; password
-reset sends a 1h link. **For local development, both links are also printed to the backend logs**
-with a `[DEV]` prefix, so you can verify/reset without a real inbox:
+Use one shared MongoDB database. Configure MONGO_URL in the Vercel production environment. The backend also accepts MONGODB_URI, MONGODB_URL and MONGO_URI, in that order after MONGO_URL. Remove any stale localhost value. Keep DB_NAME set to the existing database name. If omitted, the URI database or test_database is used. Allow the application to reach the cluster and grant read/write and index creation on the app database. Store a private stable JWT_SECRET in Vercel or use the automatically generated database key. Never commit actual credentials. Redeploy after changing environment settings.
 
-```
-tail -f /var/log/supervisor/backend.*.log | grep "\[DEV\]"
-```
+GET /api/status reports storage readiness. Unconfigured storage prevents account creation and scan writes. A successful save requires an acknowledged MongoDB write. Users who only existed in a terminated server process need to register again. Older sessions may require a new login. History returns thumbnails and loads the full photograph when a report opens.
 
-Email verification is **optional** — unverified users can still use the app, but the dashboard shows
-a reminder banner.
+Run `python tests/persistence_check.py` from backend with MongoDB running locally on port 27017. The check uses and removes a randomly named temporary database. It verifies restart persistence, duplicate registration, logout, refresh, image retrieval, isolation, and deletion.
 
 ## Plant analysis
 

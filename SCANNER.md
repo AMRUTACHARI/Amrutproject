@@ -1,6 +1,6 @@
 # FLORAai local scanner
 
-The FastAPI process loads the bundled CPU models on first use. Photos are uploaded to FLORAai and saved to the signed-in user's history. The scanner never sends them to an external inference service. The web app still needs a network connection. Set a private, stable JWT_SECRET across deployments. Without it, a temporary process key expires when the process restarts. Admin seeding requires ADMIN_EMAIL and ADMIN_PASSWORD. Rotate any previously published defaults and review existing seeded accounts.
+The FastAPI process loads the bundled CPU models on first use. Photos are uploaded to FLORAai and saved to the signed-in user's history. The scanner never sends them to an external inference service. The web app still needs a network connection. Set a private, stable JWT_SECRET across deployments. If omitted, instances share a random signing key stored in the private MongoDB app_config collection. Admin seeding requires ADMIN_EMAIL and ADMIN_PASSWORD. Rotate any previously published defaults and review existing seeded accounts.
 
 Install backend/requirements.txt under Python 3.12. Start the existing app with MongoDB and the included React build. Run the scanner tests from backend with `python -m unittest discover -s tests -p test_scanner.py`. GET /api/scanner reports the configured capabilities. A catalogue photo opens its reference entry and bypasses inference.
 

@@ -74,9 +74,7 @@ export default function Signup() {
           <Alert className="border-primary/30 bg-primary/5">
             <CheckCircle2 className="h-4 w-4 text-primary" />
             <AlertDescription className="text-foreground">
-              Your FLORAai account is ready. We’ve sent a verification link to{" "}
-              <span className="font-semibold">{form.email}</span>. Verify your email to unlock every
-              feature — but you can start scanning right away.
+              Your account is ready. Sign in with {form.email} to access your saved plant reports.
             </AlertDescription>
           </Alert>
           <Button
@@ -85,9 +83,6 @@ export default function Signup() {
             data-testid="goto-dashboard-button"
           >
             Go to my dashboard
-          </Button>
-          <Button variant="outline" onClick={() => navigate("/verify-email")} className="w-full" data-testid="goto-verify-button">
-            I have a verification code
           </Button>
         </div>
       </AuthLayout>

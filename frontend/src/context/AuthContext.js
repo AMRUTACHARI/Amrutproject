@@ -7,56 +7,38 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null); // null = checking, false = guest, object = authed
   const [loading, setLoading] = useState(true);
 
+  const [sessionError, setSessionError] = useState(false);
   const refreshUser = useCallback(async () => {
+    setLoading(true);
+    setSessionError(false);
     try {
-      const { data } = await api.get("/auth/me", { timeout: 3500 });
+      const { data } = await api.get("/auth/me");
       setUser(data.user);
       return data.user;
-    } catch {
+    } catch (err) {
+      setSessionError(err.response?.status !== 401);
       setUser(false);
       return false;
+    } finally {
+      setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    let active = true;
-    const safetyTimer = setTimeout(() => {
-      if (active) setLoading(false);
-    }, 2500);
-
-    (async () => {
-      try {
-        await refreshUser();
-      } catch {
-        if (active) setUser(false);
-      } finally {
-        if (active) {
-          clearTimeout(safetyTimer);
-          setLoading(false);
-        }
-      }
-    })();
-
-    return () => {
-      active = false;
-      clearTimeout(safetyTimer);
-    };
+    localStorage.removeItem("flora_token");
+    refreshUser();
   }, [refreshUser]);
 
   const login = async (email, password, remember) => {
     const { data } = await api.post("/auth/login", { email, password, remember });
-    if (data.token) {
-      localStorage.setItem("flora_token", data.token);
-    }
+    setSessionError(false);
     setUser(data.user);
     return data.user;
   };
 
   const register = async (payload) => {
     const { data } = await api.post("/auth/register", payload);
-    if (data.token) {
-      localStorage.setItem("flora_token", data.token);
-    }
+    setSessionError(false);
     setUser(data.user);
     return data;
   };
@@ -71,7 +53,7 @@ export function AuthProvider({ children }) {
     setUser(false);
   };
 
-  const value = { user, loading, login, register, logout, setUser, refreshUser };
+  const value = { user, loading, sessionError, login, register, logout, setUser, refreshUser };
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 

@@ -76,6 +76,7 @@ export default function Dashboard() {
   const [isDragging, setIsDragging] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
+  const [recentError, setRecentError] = useState("");
   const [recent, setRecent] = useState([]);
 
   const plantGroups = useMemo(() => {
@@ -98,8 +99,8 @@ export default function Dashboard() {
   const loadRecent = () =>
     api
       .get("/users/me/history")
-      .then((r) => setRecent(r.data.scans.slice(0, 5)))
-      .catch(() => {});
+      .then((r) => { setRecent(r.data.scans.slice(0, 5)); setRecentError(""); })
+      .catch((err) => setRecentError(apiError(err)));
 
   useEffect(() => {
     loadRecent();
@@ -159,7 +160,7 @@ export default function Dashboard() {
         plant_name: plant === "Other / Auto-detect" ? "" : plant === "custom" ? custom : plant,
       }, { timeout: 30000 });
       setResult(data.scan);
-      toast.success("Photo review complete.");
+      toast.success("Report saved to your history.");
       loadRecent();
     } catch (err) {
       setError(apiError(err));
@@ -508,7 +509,7 @@ export default function Dashboard() {
               </div>
 
               <div className="space-y-2.5" data-testid="recent-scans">
-                {recent.length === 0 ? (
+                {recentError ? <button className="text-sm" onClick={loadRecent}>History unavailable. Retry</button> : recent.length === 0 ? (
                   <Card className="rounded-2xl border-dashed border-primary/20 bg-transparent">
                     <CardContent className="flex flex-col items-center gap-2 py-10 text-center">
                       <Sprout className="h-8 w-8 text-muted-foreground/40" />

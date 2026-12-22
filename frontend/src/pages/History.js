@@ -292,6 +292,7 @@ export default function HistoryPage() {
                     ? "No plants scanned yet. Take or upload your first photo on the Scan Plant page."
                     : "No saved scans match your search or filter."}
                 </p>
+                {loadError && <Button onClick={load}>Retry</Button>}
               </CardContent>
             </Card>
           ) : viewMode === "table" ? (

@@ -34,15 +34,7 @@ export const API = resolveApiBaseUrl();
 const api = axios.create({
   baseURL: API,
   withCredentials: true,
-  timeout: 10000,
-});
-
-api.interceptors.request.use((config) => {
-  const token = typeof window !== "undefined" ? localStorage.getItem("flora_token") : null;
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
-  }
-  return config;
+  timeout: 25000,
 });
 
 // Attempt a silent refresh once on 401, then retry the original request.
@@ -56,17 +48,16 @@ api.interceptors.response.use(
     const isAuthProbe =
       url.includes("/auth/login") ||
       url.includes("/auth/refresh") ||
-      url.includes("/auth/me") ||
+      url.includes("/auth/logout") ||
       url.includes("/auth/register");
     if (status === 401 && !original._retry && !isAuthProbe) {
       original._retry = true;
       try {
-        refreshing = refreshing || api.post("/auth/refresh");
+        refreshing = refreshing || api.post("/auth/refresh").finally(() => { refreshing = null; });
         await refreshing;
-        refreshing = null;
         return api(original);
       } catch (e) {
-        refreshing = null;
+        return Promise.reject(e);
       }
     }
     return Promise.reject(error);
